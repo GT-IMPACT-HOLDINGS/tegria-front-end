@@ -25,6 +25,10 @@
   --color-accent-green: rgba(128, 238, 99, 0.32);
   --color-accent-green-solid: #80ee63;
 
+  /* Marker highlight for OSNG quotes opened from chat blockquotes */
+  --color-quote-mark-bg: rgba(128, 238, 99, 0.22);
+  --color-quote-mark-bar: #80ee63;
+
   /* ─── Status ─── */
   --color-status-draft: #828282;
   --color-status-ready: #e8a838;

@@ -4,6 +4,8 @@
  *
  *   DEPLOY_TARGET  `dev` (default) | `prod` — picks a hard-wired GTIH origin.
  *   GTIH_SDK_URL   Absolute URL of gtih-sdk.js; overrides DEPLOY_TARGET.
+ *   OSNG_STORE_BASE_URL  Absolute base of the portable OSNG Store
+ *     (default: `{GTIH origin}/tegria/v1/osng-store`).
  *
  * Values are read by Vite when the dev server starts or when `vite build` runs.
  */
@@ -47,4 +49,28 @@ export function resolveGtihOrigin(): string {
 /** Sole pre-execution GTIH fact for Tegria: absolute SDK URL. */
 export function resolveGtihSdkUrl(): string {
   return GTIH_SDK_URL_OVERRIDE || `${resolveGtihOrigin()}${GTIH_SDK_PATH}`;
+}
+
+const OSNG_STORE_PATH = "/tegria/v1/osng-store";
+const OSNG_STORE_BASE_URL_OVERRIDE = String(
+  import.meta.env.OSNG_STORE_BASE_URL ?? ""
+).trim();
+
+/** Portable OSNG Store base (no trailing slash). */
+export function resolveOsngStoreBaseUrl(): string {
+  if (OSNG_STORE_BASE_URL_OVERRIDE) {
+    return OSNG_STORE_BASE_URL_OVERRIDE.replace(/\/+$/, "");
+  }
+  return `${resolveGtihOrigin()}${OSNG_STORE_PATH}`;
+}
+
+/** Turn a GTIH root-relative path into an absolute URL on the GTIH origin. */
+export function resolveGtihAbsoluteUrl(
+  pathOrUrl: string | null | undefined
+): string | null {
+  const raw = String(pathOrUrl || "").trim();
+  if (!raw) return null;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) return raw;
+  const origin = resolveGtihOrigin().replace(/\/+$/, "");
+  return raw.startsWith("/") ? `${origin}${raw}` : `${origin}/${raw}`;
 }

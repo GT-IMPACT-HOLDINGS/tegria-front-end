@@ -18,6 +18,12 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   // Only these names (plus VITE_*) are exposed to browser code — keep them exact.
   envPrefix: ["VITE_", "DEPLOY_TARGET", "GTIH_SDK_URL"],
+  // Stamp when this frontend package was built / last deployed (override via TEGIA_DEPLOYED_AT).
+  define: {
+    __TEGRIA_DEPLOYED_AT__: JSON.stringify(
+      process.env.TEGRIA_DEPLOYED_AT || new Date().toISOString()
+    ),
+  },
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),
