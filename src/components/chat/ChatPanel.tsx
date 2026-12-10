@@ -1,41 +1,47 @@
-import { CloseIcon, MoreIcon, LocationIcon, AttachIcon, SendIcon, TergiaLogo } from "../icons";
+import { CloseIcon, MoreIcon, LocationIcon, AttachIcon, SendIcon } from "../icons";
 import { useState } from "react";
+import type { OsngPack } from "../../lib/packSession";
+import { OsnLinkedProse, type OpenOsnFromChat } from "../../lib/osnTitleLinks";
 
 interface ChatPanelProps {
   onClose?: () => void;
-  onPropose?: (intent: string) => Promise<void>;
+  onSend?: (intent: string) => Promise<void>;
   busy?: boolean;
   statusText?: string | null;
   statusIsError?: boolean;
   /** Prompt title shown in the chat body (volume / outcome framing). */
   chatTitle?: string;
+  contextLabel?: string;
+  placeholder?: string;
+  /** When set with onOpenOsn, OSN titles in status replies become links. */
+  pack?: OsngPack | null;
+  onOpenOsn?: OpenOsnFromChat;
 }
 
 export function ChatPanel({
   onClose,
-  onPropose,
+  onSend,
   busy,
   statusText,
   statusIsError,
   chatTitle = "",
+  contextLabel = "",
+  placeholder = "Express your desired outcome..",
+  pack = null,
+  onOpenOsn,
 }: ChatPanelProps) {
   const [intent, setIntent] = useState("");
 
   async function handleSend() {
     const text = intent.trim();
-    if (!text || busy || !onPropose) return;
-    await onPropose(text);
+    if (!text || busy || !onSend) return;
+    await onSend(text);
+    setIntent("");
   }
 
   return (
     <div className="bg-bg-surface rounded-2xl flex flex-col h-full overflow-hidden">
-      <div className="flex items-center justify-between p-4 h-[76px]">
-        <div className="flex items-center gap-2">
-          <TergiaLogo size={40} className="opacity-80" />
-          <span className="text-text-white font-medium text-base opacity-80">
-            Tegria
-          </span>
-        </div>
+      <div className="flex items-center justify-end p-4 h-[76px]">
         <div className="flex items-center gap-1">
           <button type="button" className="flex items-center justify-center size-10 text-text-muted hover:text-text-primary">
             <MoreIcon size={24} />
@@ -62,26 +68,37 @@ export function ChatPanel({
               {chatTitle}
             </span>
             {statusText ? (
-              <pre
-                className={
-                  statusIsError
-                    ? "text-xs whitespace-pre-wrap font-mono leading-relaxed max-h-64 overflow-y-auto"
-                    : "text-text-context text-sm whitespace-pre-wrap font-sans"
-                }
-                style={statusIsError ? { color: "#e88a8a" } : undefined}
-              >
-                {statusText}
-              </pre>
+              statusIsError || !pack || !onOpenOsn ? (
+                <pre
+                  className={
+                    statusIsError
+                      ? "text-xs whitespace-pre-wrap font-mono leading-relaxed max-h-64 overflow-y-auto"
+                      : "text-text-context text-sm whitespace-pre-wrap font-sans"
+                  }
+                  style={statusIsError ? { color: "#e88a8a" } : undefined}
+                >
+                  {statusText}
+                </pre>
+              ) : (
+                <OsnLinkedProse
+                  text={statusText}
+                  pack={pack}
+                  onOpenOsn={onOpenOsn}
+                  className="text-text-context text-sm whitespace-pre-wrap font-sans max-h-64 overflow-y-auto"
+                />
+              )
             ) : null}
           </div>
         </div>
       </div>
 
       <div className="mx-2.5 mb-3 bg-bg-input rounded-2xl pb-0.5 px-0.5">
-        <div className="flex items-center gap-2 px-2.5 py-4">
-          <LocationIcon size={24} className="text-text-muted" />
-          <span className="text-text-context text-base">Context: Day zero garden</span>
-        </div>
+        {contextLabel ? (
+          <div className="flex items-center gap-2 px-2.5 py-4">
+            <LocationIcon size={24} className="text-text-muted" />
+            <span className="text-text-context text-base">{contextLabel}</span>
+          </div>
+        ) : null}
 
         <div className="bg-bg-surface border border-border-subtle rounded-2xl overflow-hidden">
           <div className="px-6 pt-4 pb-1">
@@ -95,7 +112,7 @@ export function ChatPanel({
                 }
               }}
               disabled={!!busy}
-              placeholder="Ask anything..."
+              placeholder={placeholder}
               rows={3}
               className="w-full resize-none bg-transparent text-text-primary text-base placeholder:text-text-placeholder outline-none"
             />

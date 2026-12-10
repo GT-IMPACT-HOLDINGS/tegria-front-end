@@ -1,4 +1,10 @@
-import { PlusIcon, CopyIcon } from "../icons";
+import {
+  EvidenceMarkIcon,
+  FolderIcon,
+  PlayIcon,
+  PlusIcon,
+  ReverseEngineerIcon,
+} from "../icons";
 import { StatusIndicator } from "../ui/StatusIndicator";
 import type { TreeItem } from "../../data/pages";
 
@@ -8,6 +14,15 @@ interface SidebarProps {
   onItemClick: (id: string) => void;
   onAnchorClick: (pageId: string, anchorId: string) => void;
   onCreateVolume?: () => void;
+  onOpenLibrary?: () => void;
+  onRealize?: () => void;
+  onReverseEngineer?: () => void;
+  canRealize?: boolean;
+  realizing?: boolean;
+  reverseEngineering?: boolean;
+  busy?: boolean;
+  volumeMark?: "hidden" | "pending" | "approved";
+  volumeRootId?: string | null;
 }
 
 export function Sidebar({
@@ -16,7 +31,18 @@ export function Sidebar({
   onItemClick,
   onAnchorClick,
   onCreateVolume,
+  onOpenLibrary,
+  onRealize,
+  onReverseEngineer,
+  canRealize = false,
+  realizing = false,
+  reverseEngineering = false,
+  busy = false,
+  volumeMark = "hidden",
+  volumeRootId = null,
 }: SidebarProps) {
+  const actionsDisabled = busy || realizing || reverseEngineering;
+
   function handleClick(item: TreeItem) {
     if (item.type === "file") {
       const parentId = item.parentId ?? "";
@@ -31,25 +57,65 @@ export function Sidebar({
       <div className="flex items-center justify-between px-4 py-5 h-20">
         <button
           type="button"
-          onClick={() => onCreateVolume?.()}
-          title="create a new volume"
-          aria-label="create a new volume"
-          className="flex items-center justify-center size-10 rounded-lg text-text-white hover:bg-bg-surface-hover hover:text-text-primary"
+          onClick={() => onOpenLibrary?.()}
+          title="Open volumes library"
+          aria-label="Open volumes library"
+          className="flex items-center justify-center size-10 rounded-lg text-text-muted hover:text-text-primary hover:bg-bg-surface-hover"
         >
-          <PlusIcon size={24} />
+          <FolderIcon size={24} />
         </button>
-        <button
-          type="button"
-          className="flex items-center justify-center size-10 text-text-muted hover:text-text-primary"
-        >
-          <CopyIcon size={24} />
-        </button>
+        <div className="flex items-center gap-1">
+          {canRealize ? (
+            <button
+              type="button"
+              onClick={() => {
+                if (!realizing) onRealize?.();
+              }}
+              title={realizing ? "Realization in progress" : "Realize"}
+              aria-label="Realize"
+              aria-busy={realizing}
+              className={`flex items-center justify-center size-10 rounded-lg text-text-muted hover:text-text-primary hover:bg-bg-surface-hover ${
+                realizing ? "opacity-50 cursor-default" : ""
+              }`}
+            >
+              <PlayIcon size={22} />
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={() => {
+              if (!actionsDisabled) onReverseEngineer?.();
+            }}
+            title={
+              reverseEngineering
+                ? "Reverse-engineering in progress"
+                : "Reverse-engineer a codebase zip into an OSNG draft"
+            }
+            aria-label="Reverse-engineer codebase zip"
+            aria-busy={reverseEngineering}
+            disabled={actionsDisabled}
+            className={`flex items-center justify-center size-10 rounded-lg text-text-muted hover:text-text-primary hover:bg-bg-surface-hover ${
+              actionsDisabled ? "opacity-50 cursor-default" : ""
+            }`}
+          >
+            <ReverseEngineerIcon size={22} />
+          </button>
+          <button
+            type="button"
+            onClick={() => onCreateVolume?.()}
+            title="create a new volume"
+            aria-label="create a new volume"
+            className="flex items-center justify-center size-10 rounded-lg text-text-white hover:bg-bg-surface-hover hover:text-text-primary"
+          >
+            <PlusIcon size={24} />
+          </button>
+        </div>
       </div>
 
       <nav className="flex flex-col overflow-y-auto relative">
         {treeData.length === 0 ? (
           <p className="px-4 py-3 text-text-muted text-sm">
-            Empty garden — create a volume, then Ask Anything to propose a single-OSN OSNG.
+            Open the library or create a volume
           </p>
         ) : null}
         {treeData.map((item, index) => {
@@ -79,7 +145,9 @@ export function Sidebar({
                     left: item.depth === 2 ? 53 : 28,
                     top: 0,
                     width: 1,
-                    height: isLastChild(treeData, index, item.depth) ? "50%" : "100%",
+                    height: isLastChild(treeData, index, item.depth)
+                      ? "50%"
+                      : "100%",
                   }}
                 />
                 <span className="text-text-muted text-sm">{item.label}</span>
@@ -89,6 +157,11 @@ export function Sidebar({
 
           const isTask = item.type === "task";
           const paddingLeft = isTask ? 45 : 20;
+          const showVolumeMark =
+            volumeMark !== "hidden" &&
+            volumeRootId != null &&
+            item.id === volumeRootId &&
+            item.depth === 0;
 
           return (
             <div
@@ -115,7 +188,9 @@ export function Sidebar({
                     left: item.depth === 1 ? 28 : 53,
                     top: 0,
                     width: 1,
-                    height: isLastChild(treeData, index, item.depth) ? "50%" : "100%",
+                    height: isLastChild(treeData, index, item.depth)
+                      ? "50%"
+                      : "100%",
                   }}
                 />
               )}
@@ -140,7 +215,17 @@ export function Sidebar({
               )}
 
               <StatusIndicator status={item.status ?? "draft"} size={16} />
-              <span className="text-text-white font-medium text-sm">{item.label}</span>
+              <span className="text-text-white font-medium text-sm flex-1 truncate">
+                {item.label}
+              </span>
+              {showVolumeMark ? (
+                <span className="mr-3 shrink-0" title="Volume approval">
+                  <EvidenceMarkIcon
+                    mark={volumeMark === "approved" ? "approved" : "pending"}
+                    size={14}
+                  />
+                </span>
+              ) : null}
             </div>
           );
         })}
@@ -149,7 +234,11 @@ export function Sidebar({
   );
 }
 
-function isLastChild(items: TreeItem[], currentIndex: number, depth: number): boolean {
+function isLastChild(
+  items: TreeItem[],
+  currentIndex: number,
+  depth: number
+): boolean {
   for (let i = currentIndex + 1; i < items.length; i++) {
     if (items[i].depth < depth) return true;
     if (items[i].depth === depth) return false;

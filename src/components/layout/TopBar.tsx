@@ -1,5 +1,5 @@
 import { Avatar } from "../ui/Avatar";
-import { BellIcon, CubeIcon, SearchIcon } from "../icons";
+import { BellIcon, CubeIcon, SearchIcon, TergiaLogo } from "../icons";
 
 interface TopBarProps {
   chatOpen: boolean;
@@ -10,10 +10,7 @@ export function TopBar({ chatOpen, onToggleChat }: TopBarProps) {
   return (
     <header className="flex h-[60px] items-center justify-between px-6 bg-bg-primary">
       <div className="flex items-center gap-2">
-        <span className="text-text-white font-semibold text-base tracking-wide">
-          TERGIA
-        </span>
-        <span className="text-text-muted text-base">Deployed 5m ago</span>
+        <TergiaLogo size={40} className="opacity-80" />
       </div>
 
       <div className="flex items-center gap-2">
