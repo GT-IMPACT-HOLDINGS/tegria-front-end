@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Sidebar } from "./Sidebar";
 import { TopBar } from "./TopBar";
 import {
@@ -32,7 +32,22 @@ import {
   resolveGtihAbsoluteUrl,
   subgraphIds,
 } from "../../lib/gtihClient";
+import {
+  SAMPLES_GARDEN_ID,
+  type GardenSourceId,
+} from "../../lib/gardenSource";
+import { adoptPackIntoGarden } from "../../lib/git/adoptPack";
+import { listGardenBindings } from "../../lib/git/gardenBindings";
+import { createGitHubPackageGardenSource } from "../../lib/git/gitHubGardenSource";
+import { formatGitError } from "../../lib/git/githubPackageRepo";
+import {
+  flushPendingQuietCommit,
+  requestQuietCommit as enqueueQuietCommit,
+} from "../../lib/git/quietCommitScheduler";
 import { getGarden, getVolume } from "../../lib/osngStoreClient";
+import {
+  isGitPackGardenId,
+} from "../../lib/packSession";
 import { registerSessionDraftPack } from "../../lib/sessionGardenDrafts";
 import {
   applySessionToVolumeEnvelope,
@@ -78,7 +93,29 @@ export function MainLayout() {
   const [pages, setPages] = useState<Record<string, PageData>>({});
   const [treeData, setTreeData] = useState<TreeItem[]>([]);
   const [pack, setPack] = useState<OsngPack | null>(null);
+  /** Always-current pack for session-end quiet commits (avoids stale closures). */
+  const packRef = useRef<OsngPack | null>(null);
+  packRef.current = pack;
+  /**
+   * Garden that owns the open cockpit pack (Samples or git:owner/repo).
+   * Null for propose/create drafts not yet bound to a garden. Phase 4+ uses
+   * this for quiet commits / Sync; Samples stays non-writable for Git.
+   */
+  const [packGardenId, setPackGardenId] = useState<GardenSourceId | null>(
+    null
+  );
+  const packGardenIdRef = useRef<GardenSourceId | null>(null);
+  packGardenIdRef.current = packGardenId;
+  /** Last gallery tab (Samples / git:… / +) — create context when + is used. */
+  const lastGalleryTabRef = useRef<string>(SAMPLES_GARDEN_ID);
+  /**
+   * Garden to bind a new propose into (set on Sidebar +).
+   * Git id → auto-adopt after propose; samples/null → session draft on Samples.
+   */
+  const pendingCreateGardenIdRef = useRef<GardenSourceId | null>(null);
   const [treeStatus, setTreeStatus] = useState<"draft" | "ready">("draft");
+  const treeStatusRef = useRef<"draft" | "ready">(treeStatus);
+  treeStatusRef.current = treeStatus;
   const [busy, setBusy] = useState(false);
   /** True only while Realize (play) is in flight — not propose/edit. */
   const [realizing, setRealizing] = useState(false);
@@ -148,13 +185,50 @@ export function MainLayout() {
     [pages, treeStatus]
   );
 
-  const handleAnchorClick = useCallback((pageId: string, anchorId: string) => {
-    setActivePageId(pageId);
-    setScrollAnchor(anchorId);
-    setTimeout(() => setScrollAnchor(null), 100);
+  /** Quiet-commit on session end only (blur / page change / edit turn / Sync). */
+  const flushQuietCommitNow = useCallback((nextPack?: OsngPack | null) => {
+    const gardenId = packGardenIdRef.current;
+    if (!isGitPackGardenId(gardenId)) return;
+    if (treeStatusRef.current !== "ready") return;
+    const target = nextPack ?? packRef.current;
+    if (!target) return;
+    enqueueQuietCommit(gardenId, target);
   }, []);
 
+  /**
+   * Intentional OSN/page navigation (sidebar, chat link, anchors) — not scroll spy.
+   * Ends the prior viewing/editing session and flushes any in-memory Git pack edits.
+   */
+  const selectPage = useCallback(
+    (pageId: string) => {
+      if (pageId && pageId !== activePageId) {
+        flushQuietCommitNow();
+      }
+      setActivePageId(pageId);
+    },
+    [activePageId, flushQuietCommitNow]
+  );
+
+  const handleAnchorClick = useCallback(
+    (pageId: string, anchorId: string) => {
+      selectPage(pageId);
+      setScrollAnchor(anchorId);
+      setTimeout(() => setScrollAnchor(null), 100);
+    },
+    [selectPage]
+  );
+
   const handleCreateVolume = useCallback(() => {
+    const tab = String(lastGalleryTabRef.current || "").trim();
+    const priorPackGarden = packGardenIdRef.current;
+    // Prefer the gallery tab the user was just on; else the open pack’s garden.
+    let createTarget: GardenSourceId | null = null;
+    if (isGitPackGardenId(tab)) createTarget = tab;
+    else if (tab === SAMPLES_GARDEN_ID) createTarget = SAMPLES_GARDEN_ID;
+    else if (isGitPackGardenId(priorPackGarden)) createTarget = priorPackGarden;
+    else if (priorPackGarden === SAMPLES_GARDEN_ID) createTarget = SAMPLES_GARDEN_ID;
+    pendingCreateGardenIdRef.current = createTarget;
+    flushQuietCommitNow();
     setChatTitle(CHAT_TITLE_NEW_VOLUME);
     setChatOpen(true);
     setStatusText(null);
@@ -163,9 +237,11 @@ export function MainLayout() {
     setTreeData([]);
     setActivePageId("");
     setPack(null);
+    packRef.current = null;
+    setPackGardenId(null);
     setTreeStatus("draft");
     setPriorRunId(null);
-  }, []);
+  }, [flushQuietCommitNow]);
 
   const openModalAfterPlayfieldDim = useCallback(
     async (open: () => void) => {
@@ -197,26 +273,75 @@ export function MainLayout() {
 
   const handleOpenVolumeFromLibrary = useCallback(
     async (selection: GardenOpenSelection) => {
-      // Store garden + session drafts; session graph may attach across both.
-      const garden = await getGarden();
-      const merged = mergeSessionIntoGarden(garden);
-      let envelope;
-      try {
-        envelope = await getVolume(selection.volumeRootId);
-      } catch (storeErr) {
-        envelope = envelopeFromSessionPool(
-          selection.volumeRootId,
+      const gardenId = String(selection.gardenId || "").trim();
+      if (!gardenId) {
+        throw new Error("Open selection is missing gardenId.");
+      }
+      pendingCreateGardenIdRef.current = null;
+
+      // Land in-memory Git edits before any Git read; await so reopen cannot race.
+      flushQuietCommitNow();
+      await flushPendingQuietCommit();
+
+      // Same Git garden already open: keep cockpit memory (source of truth until Sync).
+      // Re-fetching can return browser-cached Git contents and wipe fresher local edits.
+      const focusId =
+        selection.focusOsnId || selection.volumeRootId || "";
+      const mem = packRef.current;
+      if (
+        isGitPackGardenId(gardenId) &&
+        gardenId === packGardenIdRef.current &&
+        mem &&
+        (mem.nodes || []).some((n) => String(n.id || "") === focusId)
+      ) {
+        setActivePageId(focusId);
+        setLibraryOpen(false);
+        setStatusText(null);
+        setStatusIsError(false);
+        setChatTitle(CHAT_TITLE_EDIT);
+        return;
+      }
+
+      let next: OsngPack | null = null;
+
+      if (gardenId === SAMPLES_GARDEN_ID) {
+        // Store garden + session drafts; session graph may attach across both.
+        const garden = await getGarden();
+        const merged = mergeSessionIntoGarden(garden);
+        let envelope;
+        try {
+          envelope = await getVolume(selection.volumeRootId);
+        } catch (storeErr) {
+          envelope = envelopeFromSessionPool(
+            selection.volumeRootId,
+            merged.nodes
+          );
+          if (!envelope) throw storeErr;
+        }
+        const withSession = applySessionToVolumeEnvelope(
+          envelope,
           merged.nodes
         );
-        if (!envelope) throw storeErr;
+        next = packFromEnvelope(withSession);
+      } else {
+        const binding = listGardenBindings().find((b) => b.id === gardenId);
+        if (!binding) {
+          throw new Error(
+            "That Git garden is no longer connected. Reconnect it from the + tab."
+          );
+        }
+        try {
+          const source = createGitHubPackageGardenSource(binding);
+          const envelope = await source.loadVolume(selection.volumeRootId);
+          next = packFromEnvelope(envelope);
+        } catch (e) {
+          throw new Error(formatGitError(e));
+        }
       }
-      const withSession = applySessionToVolumeEnvelope(
-        envelope,
-        merged.nodes
-      );
-      const next = packFromEnvelope(withSession);
+
       if (!next) throw new Error("Volume envelope was empty");
       const mapped = adoptPack(next, { status: "ready" });
+      setPackGardenId(gardenId);
       const focus =
         selection.focusOsnId && mapped.pages[selection.focusOsnId]
           ? selection.focusOsnId
@@ -228,9 +353,10 @@ export function MainLayout() {
       setChatTitle(CHAT_TITLE_EDIT);
       setPriorRunId(null);
     },
-    [adoptPack]
+    [adoptPack, flushQuietCommitNow]
   );
 
+  /** Field blur from DocumentView EditableBlock — ends the editing session. */
   const handleOutcomeEdit = useCallback(
     (osnId: string, field: "output_spec" | "doe", text: string) => {
       setPack((prev) => {
@@ -242,10 +368,13 @@ export function MainLayout() {
         setTreeData(mapped.tree);
         setSamples((s) => markInvolvedEarlier(s, packNodeIds(next)));
         if (treeStatus === "draft") registerSessionDraftPack(next);
+        packRef.current = next;
+        // Session end: contentEditable already deferred pack update until blur.
+        flushQuietCommitNow(next);
         return next;
       });
     },
-    [treeStatus]
+    [flushQuietCommitNow, treeStatus]
   );
 
   const handleProposeOrEdit = useCallback(
@@ -278,12 +407,45 @@ export function MainLayout() {
           );
           const next = packFromEnvelope(envelope);
           if (!next) throw new Error("Propose returned an empty envelope");
-          const mapped = adoptPack(next, { status: "draft" });
-          if (mapped.rootId) setActivePageId(mapped.rootId);
-          setChatTitle(CHAT_TITLE_EDIT);
-          setStatusIsError(false);
-          setStatusText(expressDraftReady());
-          setPriorRunId(null);
+          const createTarget = pendingCreateGardenIdRef.current;
+          pendingCreateGardenIdRef.current = null;
+          if (createTarget && isGitPackGardenId(createTarget)) {
+            // Bind into the Git garden the user was in when they hit + (no Samples draft).
+            const mapped = adoptPack(next, { status: "ready" });
+            try {
+              const result = await adoptPackIntoGarden({
+                gardenId: createTarget,
+                pack: next,
+              });
+              setPackGardenId(createTarget);
+              if (mapped.rootId) setActivePageId(mapped.rootId);
+              setChatTitle(CHAT_TITLE_EDIT);
+              setStatusIsError(false);
+              setStatusText(
+                `Proposed into garden on ${result.workingBranch}. Quiet commits and Sync are enabled.`
+              );
+              setPriorRunId(null);
+            } catch (adoptErr) {
+              // Keep cockpit pack; fall back to Samples session draft + manual Adopt.
+              adoptPack(next, { status: "draft" });
+              setPackGardenId(null);
+              if (mapped.rootId) setActivePageId(mapped.rootId);
+              setChatTitle(CHAT_TITLE_EDIT);
+              setStatusIsError(true);
+              setStatusText(
+                `Propose succeeded, but adopt into the Git garden failed: ${formatGitError(adoptErr)}. Use Adopt into garden, or fix the connection.`
+              );
+              setPriorRunId(null);
+            }
+          } else {
+            const mapped = adoptPack(next, { status: "draft" });
+            setPackGardenId(null);
+            if (mapped.rootId) setActivePageId(mapped.rootId);
+            setChatTitle(CHAT_TITLE_EDIT);
+            setStatusIsError(false);
+            setStatusText(expressDraftReady());
+            setPriorRunId(null);
+          }
         } catch (e) {
           setStatusIsError(true);
           setStatusText(formatProposeError(e));
@@ -321,6 +483,9 @@ export function MainLayout() {
             status: treeStatus,
             markEarlier: true,
           });
+          packRef.current = revised;
+          // Propose/Edit turn complete — session end for chat-driven pack changes.
+          flushQuietCommitNow(revised);
           if (activePageId && mapped.pages[activePageId]) {
             /* keep focus */
           } else if (mapped.rootId) {
@@ -338,7 +503,7 @@ export function MainLayout() {
         setBusy(false);
       }
     },
-    [activePageId, adoptPack, pack, treeStatus]
+    [activePageId, adoptPack, flushQuietCommitNow, pack, treeStatus]
   );
 
   const handleReverseEngineer = useCallback(
@@ -375,6 +540,7 @@ export function MainLayout() {
         const next = packFromEnvelope(envelope);
         if (!next) throw new Error("Reverse-engineer returned an empty envelope");
         const mapped = adoptPack(next, { status: "draft" });
+        setPackGardenId(null);
         if (mapped.rootId) setActivePageId(mapped.rootId);
         setStatusIsError(false);
         setStatusText(expressCodebaseDraftReady());
@@ -523,35 +689,41 @@ export function MainLayout() {
   const openEvidence = useCallback(
     (osnId: string) => {
       setEvidenceFocusOsnId(osnId);
-      setActivePageId(osnId);
+      selectPage(osnId);
       setScrollAnchor("doe");
       setTimeout(() => setScrollAnchor(null), 100);
       void openModalAfterPlayfieldDim(() => setEvidenceOpen(true));
     },
-    [openModalAfterPlayfieldDim]
+    [openModalAfterPlayfieldDim, selectPage]
   );
 
   /** One-click jump from a chat title mention — same as left-panel OSN select (article top). */
-  const openOsnFromChat = useCallback<OpenOsnFromChat>((osnId, quoteSourceMarkdown) => {
-    if (!osnId) return;
-    // Last click wins: replace markers with this message's blockquotes (or clear).
-    setQuoteHighlights(extractMarkdownBlockquotes(quoteSourceMarkdown || ""));
-    // Return to the playfield immediately — do not leave contentDimmed/pointer-events:none
-    // stuck from the evidence modal open choreography.
-    setEvidenceOpen(false);
-    setModalPending(false);
-    setPlayfieldDimmed(false);
-    setScrollAnchor(null);
-    setActivePageId(osnId);
-    setFocusEpoch((n) => n + 1);
-  }, []);
+  const openOsnFromChat = useCallback<OpenOsnFromChat>(
+    (osnId, quoteSourceMarkdown) => {
+      if (!osnId) return;
+      // Last click wins: replace markers with this message's blockquotes (or clear).
+      setQuoteHighlights(extractMarkdownBlockquotes(quoteSourceMarkdown || ""));
+      // Return to the playfield immediately — do not leave contentDimmed/pointer-events:none
+      // stuck from the evidence modal open choreography.
+      setEvidenceOpen(false);
+      setModalPending(false);
+      setPlayfieldDimmed(false);
+      setScrollAnchor(null);
+      selectPage(osnId);
+      setFocusEpoch((n) => n + 1);
+    },
+    [selectPage]
+  );
 
   /** Stable handler — EvidenceModal must not re-fire focus on every parent render. */
-  const focusEvidenceSample = useCallback((osnId: string) => {
-    setActivePageId(osnId);
-    setScrollAnchor("doe");
-    setTimeout(() => setScrollAnchor(null), 100);
-  }, []);
+  const focusEvidenceSample = useCallback(
+    (osnId: string) => {
+      selectPage(osnId);
+      setScrollAnchor("doe");
+      setTimeout(() => setScrollAnchor(null), 100);
+    },
+    [selectPage]
+  );
 
   return (
     <div className="flex flex-col h-screen bg-bg-primary">
@@ -561,7 +733,7 @@ export function MainLayout() {
         <Sidebar
           treeData={treeData}
           activeItemId={activePageId}
-          onItemClick={setActivePageId}
+          onItemClick={selectPage}
           onAnchorClick={handleAnchorClick}
           onCreateVolume={handleCreateVolume}
           onOpenLibrary={handleOpenLibrary}
@@ -609,6 +781,39 @@ export function MainLayout() {
               }
               pack={pack}
               onOpenOsn={openOsnFromChat}
+              adoptTargets={
+                treeStatus === "draft" && pack
+                  ? listGardenBindings().map((b) => ({
+                      id: b.id,
+                      label: b.label,
+                    }))
+                  : []
+              }
+              onAdoptToGarden={
+                treeStatus === "draft" && pack
+                  ? async (gardenId) => {
+                      if (!pack) return;
+                      setBusy(true);
+                      setStatusIsError(false);
+                      try {
+                        const result = await adoptPackIntoGarden({
+                          gardenId,
+                          pack,
+                        });
+                        setPackGardenId(gardenId);
+                        setTreeStatus("ready");
+                        setStatusText(
+                          `Adopted into garden on ${result.workingBranch}. Quiet commits and Sync are enabled.`
+                        );
+                      } catch (e) {
+                        setStatusIsError(true);
+                        setStatusText(formatGitError(e));
+                      } finally {
+                        setBusy(false);
+                      }
+                    }
+                  : undefined
+              }
             />
           </div>
         )}
@@ -621,6 +826,43 @@ export function MainLayout() {
         focusOsnId={activePageId}
         realizing={realizing}
         realizeVolumeRootId={realizeVolumeRootId}
+        preferredGardenId={packGardenId}
+        onActiveGardenTabChange={(tabId) => {
+          lastGalleryTabRef.current = tabId;
+        }}
+        onGardenDisconnected={(gardenId) => {
+          if (packGardenId === gardenId) {
+            flushQuietCommitNow();
+            setPack(null);
+            packRef.current = null;
+            setPackGardenId(null);
+            setPages({});
+            setTreeData([]);
+            setActivePageId("");
+            setTreeStatus("draft");
+            setPriorRunId(null);
+            setStatusText(null);
+            setStatusIsError(false);
+          }
+        }}
+        onGardenSynced={(gardenId) => {
+          if (packGardenId !== gardenId || !pack) return;
+          // Reload open volume from the post-Sync working branch tip.
+          void (async () => {
+            try {
+              const binding = listGardenBindings().find((b) => b.id === gardenId);
+              if (!binding) return;
+              const source = createGitHubPackageGardenSource(binding);
+              const envelope = await source.loadVolume(pack.root_osn_id);
+              const next = packFromEnvelope(envelope);
+              if (!next) return;
+              adoptPack(next, { status: "ready" });
+            } catch (e) {
+              setStatusIsError(true);
+              setStatusText(formatGitError(e));
+            }
+          })();
+        }}
       />
 
       {pack && evidenceFocusOsnId ? (

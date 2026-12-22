@@ -16,6 +16,9 @@ interface ChatPanelProps {
   /** When set with onOpenOsn, OSN titles in status replies become links. */
   pack?: OsngPack | null;
   onOpenOsn?: OpenOsnFromChat;
+  /** Connected Git gardens available for adopt (draft packs). */
+  adoptTargets?: Array<{ id: string; label: string }>;
+  onAdoptToGarden?: (gardenId: string) => void | Promise<void>;
 }
 
 export function ChatPanel({
@@ -29,8 +32,13 @@ export function ChatPanel({
   placeholder = "Express your desired outcome..",
   pack = null,
   onOpenOsn,
+  adoptTargets = [],
+  onAdoptToGarden,
 }: ChatPanelProps) {
   const [intent, setIntent] = useState("");
+  const [adoptGardenId, setAdoptGardenId] = useState(
+    () => adoptTargets[0]?.id || ""
+  );
 
   async function handleSend() {
     const text = intent.trim();
@@ -91,6 +99,34 @@ export function ChatPanel({
           </div>
         </div>
       </div>
+
+      {adoptTargets.length > 0 && onAdoptToGarden ? (
+        <div className="mx-6 mb-3 flex flex-wrap items-center gap-2">
+          <select
+            value={adoptGardenId || adoptTargets[0]?.id || ""}
+            onChange={(e) => setAdoptGardenId(e.target.value)}
+            disabled={!!busy}
+            className="flex-1 min-w-[10rem] rounded-lg border border-white/10 bg-bg-primary px-2 py-1.5 text-xs text-text-primary"
+          >
+            {adoptTargets.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.label}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            disabled={!!busy || !(adoptGardenId || adoptTargets[0]?.id)}
+            onClick={() =>
+              void onAdoptToGarden(adoptGardenId || adoptTargets[0]!.id)
+            }
+            className="shrink-0 px-2.5 py-1.5 rounded-md text-xs bg-white/10 text-text-primary hover:bg-white/15 disabled:opacity-40"
+            title="Write this draft pack into the selected Git garden (blocked on collisions)"
+          >
+            Adopt into garden
+          </button>
+        </div>
+      ) : null}
 
       <div className="mx-2.5 mb-3 bg-bg-input rounded-2xl pb-0.5 px-0.5">
         {contextLabel ? (

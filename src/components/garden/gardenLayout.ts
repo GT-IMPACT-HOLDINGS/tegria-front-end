@@ -41,9 +41,28 @@ export type GardenLayout = {
 };
 
 function childrenMap(nodes: StoreGardenNode[]): Map<string, string[]> {
+  // Prefer runtime-derived lists already filled by Store/session merge;
+  // rebuild from parents if a node still carries empty authored children.
+  const fromParents = new Map<string, string[]>();
+  for (const n of nodes) {
+    for (const p of n.graph?.parent_osn_ids || []) {
+      const list = fromParents.get(p);
+      if (list) list.push(n.id);
+      else fromParents.set(p, [n.id]);
+    }
+  }
+  for (const [, kids] of fromParents) {
+    kids.sort((a, b) => a.localeCompare(b));
+  }
   const m = new Map<string, string[]>();
   for (const n of nodes) {
-    m.set(n.id, [...(n.graph?.child_osn_ids || [])]);
+    const derived = fromParents.get(n.id);
+    m.set(
+      n.id,
+      derived && derived.length
+        ? derived
+        : [...(n.graph?.child_osn_ids || [])]
+    );
   }
   return m;
 }

@@ -1,7 +1,9 @@
 /**
  * Cited-spec cone walks (mirrors GTIH lib/osngCones.js) for garden UI.
- * Pure — no I/O.
+ * Pure — no I/O. Native descendants use derived children (osn/0.4).
  */
+
+import { buildChildrenIndex, childrenOf, parentsOf, standardsOf } from "./osngGraph";
 
 export type ConeGraphNode = {
   id: string;
@@ -16,18 +18,17 @@ export function collectDescendants(
   rootId: string,
   byId: Map<string, ConeGraphNode>,
   seen: Set<string>,
-  results: ConeGraphNode[]
+  results: ConeGraphNode[],
+  childrenIndex?: Map<string, string[]>
 ): void {
   if (!rootId || seen.has(rootId)) return;
   const osn = byId.get(rootId);
   if (!osn) return;
   seen.add(rootId);
   results.push(osn);
-  const childIds = Array.isArray(osn.graph?.child_osn_ids)
-    ? osn.graph!.child_osn_ids!
-    : [];
-  for (const childId of childIds) {
-    collectDescendants(String(childId), byId, seen, results);
+  const index = childrenIndex || buildChildrenIndex(byId.values());
+  for (const childId of childrenOf(rootId, index)) {
+    collectDescendants(String(childId), byId, seen, results, index);
   }
 }
 
@@ -37,10 +38,7 @@ export function collectNativeAncestors(
   seen: Set<string>,
   results: ConeGraphNode[]
 ): void {
-  const parentIds = Array.isArray(osn.graph?.parent_osn_ids)
-    ? osn.graph!.parent_osn_ids!
-    : [];
-  for (const parentId of parentIds) {
+  for (const parentId of parentsOf(osn)) {
     const parent = byId.get(String(parentId));
     if (!parent || seen.has(parent.id)) continue;
     seen.add(parent.id);
@@ -50,9 +48,7 @@ export function collectNativeAncestors(
 }
 
 export function standardAncestorIds(osn: ConeGraphNode | null | undefined): string[] {
-  return Array.isArray(osn?.graph?.standard_ancestor_osn_ids)
-    ? osn!.graph!.standard_ancestor_osn_ids!.map(String)
-    : [];
+  return standardsOf(osn);
 }
 
 /**
@@ -64,14 +60,23 @@ export function includeCitedSpecCone(
   byId: Map<string, ConeGraphNode>,
   seen: Set<string>,
   results: ConeGraphNode[],
-  expandedCones: Set<string>
+  expandedCones: Set<string>,
+  childrenIndex?: Map<string, string[]>
 ): void {
   if (!cited || expandedCones.has(cited.id)) return;
   expandedCones.add(cited.id);
-  collectDescendants(cited.id, byId, seen, results);
+  const index = childrenIndex || buildChildrenIndex(byId.values());
+  collectDescendants(cited.id, byId, seen, results, index);
   collectNativeAncestors(cited, byId, seen, results);
   for (const stdId of standardAncestorIds(cited)) {
-    includeCitedSpecCone(byId.get(stdId), byId, seen, results, expandedCones);
+    includeCitedSpecCone(
+      byId.get(stdId),
+      byId,
+      seen,
+      results,
+      expandedCones,
+      index
+    );
   }
 }
 
@@ -83,6 +88,14 @@ export function resolveConeOfOsn(
   const results: ConeGraphNode[] = [];
   const seen = new Set<string>();
   const expandedCones = new Set<string>();
-  includeCitedSpecCone(byId.get(seedId), byId, seen, results, expandedCones);
+  const childrenIndex = buildChildrenIndex(byId.values());
+  includeCitedSpecCone(
+    byId.get(seedId),
+    byId,
+    seen,
+    results,
+    expandedCones,
+    childrenIndex
+  );
   return results;
 }
