@@ -1,10 +1,42 @@
-import { useEffect, useMemo, useState } from "react";
-import { CloseIcon } from "../icons";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { CloseIcon, PlusIcon } from "../icons";
 import {
-  formatStoreError,
-  getGarden,
-  type StoreGarden,
-} from "../../lib/osngStoreClient";
+  ADD_GARDEN_TAB_ID,
+  createSamplesGardenSource,
+  SAMPLES_GARDEN_ID,
+  type GalleryTabId,
+  type GardenSource,
+} from "../../lib/gardenSource";
+import {
+  listGardenBindings,
+  makeGitGardenId,
+  parseOwnerRepo,
+  removeGardenBinding,
+  upsertGardenBinding,
+} from "../../lib/git/gardenBindings";
+import { createGitHubPackageGardenSource } from "../../lib/git/gitHubGardenSource";
+import {
+  EmptyRepositoryError,
+  ensureWorkingBranch,
+  formatGitError,
+  initializeEmptyPackageRepo,
+  loadPackageRepo,
+} from "../../lib/git/githubPackageRepo";
+import {
+  ensureValidStoredPat,
+  getStoredPat,
+} from "../../lib/git/githubPatAuth";
+import {
+  clearPackageSnapshot,
+  commitGardenGraphEdits,
+} from "../../lib/git/quietCommitScheduler";
+import {
+  abortSyncGarden,
+  commitConflictResolution,
+  syncLandGarden,
+  type SyncConflictFile,
+} from "../../lib/git/syncLand";
+import { formatStoreError, type StoreGarden } from "../../lib/osngStoreClient";
 import {
   getSessionSelectedOwners,
   ownersFromGarden,
@@ -17,11 +49,18 @@ import {
 } from "../../lib/sessionGardenDrafts";
 import {
   isGardenLinkPickActive,
+  applySessionGraphToGarden,
+  clearSessionGraphOverrides,
   mergeSessionIntoGarden,
   subscribeSessionGraph,
 } from "../../lib/sessionGraphEdits";
 import { useModalPresence } from "../../lib/useModalPresence";
 import { usePlayfieldPanelBox } from "../../lib/usePlayfieldPanelBox";
+import {
+  AddGardenConnectCard,
+  type AddGardenConnectPayload,
+} from "./AddGardenConnectCard";
+import { ConflictResolvePanel } from "./ConflictResolvePanel";
 import { GardenTopBoard, type GardenOpenSelection } from "./GardenTopBoard";
 import { OwnerHighlightDropdown } from "./OwnerHighlightDropdown";
 
@@ -34,6 +73,20 @@ interface GardenBoardModalProps {
   realizing?: boolean;
   /** Volume root frozen at Realize start for the pulsing constellation. */
   realizeVolumeRootId?: string | null;
+  /** Prefer this garden tab when the gallery opens (open pack’s garden). */
+  preferredGardenId?: string | null;
+  /** Fired when the gallery tab changes (Samples / Git / +). */
+  onActiveGardenTabChange?: (tabId: string) => void;
+  /** Fired after a Git garden is disconnected (clear pack if it owned the cockpit). */
+  onGardenDisconnected?: (gardenId: string) => void;
+  /** After Sync lands — parent may refresh open pack from the new working branch. */
+  onGardenSynced?: (gardenId: string) => void;
+}
+
+const samplesSource = createSamplesGardenSource();
+
+function sourcesFromBindings(): GardenSource[] {
+  return listGardenBindings().map((b) => createGitHubPackageGardenSource(b));
 }
 
 export function GardenBoardModal({
@@ -43,10 +96,30 @@ export function GardenBoardModal({
   focusOsnId,
   realizing = false,
   realizeVolumeRootId = null,
+  preferredGardenId = null,
+  onActiveGardenTabChange,
+  onGardenDisconnected,
+  onGardenSynced,
 }: GardenBoardModalProps) {
+  const [gitSources, setGitSources] = useState<GardenSource[]>(() =>
+    sourcesFromBindings()
+  );
+  const [activeTab, setActiveTab] = useState<GalleryTabId>(SAMPLES_GARDEN_ID);
   const [garden, setGarden] = useState<StoreGarden | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [connectError, setConnectError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [emptyRepo, setEmptyRepo] = useState<{
+    token: string;
+    owner: string;
+    repo: string;
+  } | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [conflictFiles, setConflictFiles] = useState<SyncConflictFile[] | null>(
+    null
+  );
   const [opening, setOpening] = useState(false);
   const [selectedOwners, setSelectedOwners] = useState<string[]>(() =>
     getSessionSelectedOwners()
@@ -54,6 +127,40 @@ export function GardenBoardModal({
   const [graphEpoch, setGraphEpoch] = useState(0);
   const { mounted, style: fadeStyle } = useModalPresence(open);
   const panelBox = usePlayfieldPanelBox(mounted);
+
+  const sourcesById = useMemo(() => {
+    const map = new Map<string, GardenSource>();
+    map.set(samplesSource.id, samplesSource);
+    for (const src of gitSources) map.set(src.id, src);
+    return map;
+  }, [gitSources]);
+
+  const activeSource =
+    activeTab === ADD_GARDEN_TAB_ID ? null : sourcesById.get(activeTab) ?? null;
+  const showSamplesBoard = activeTab === SAMPLES_GARDEN_ID;
+  const showAddCard = activeTab === ADD_GARDEN_TAB_ID;
+  const showGitBoard = Boolean(activeSource && activeSource.kind === "git");
+  const showBoard = showSamplesBoard || showGitBoard;
+
+  const refreshGitSources = useCallback(() => {
+    setGitSources(sourcesFromBindings());
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    refreshGitSources();
+    const preferred = String(preferredGardenId || "").trim();
+    if (!preferred) return;
+    const known = new Set<string>([
+      SAMPLES_GARDEN_ID,
+      ...listGardenBindings().map((b) => b.id),
+    ]);
+    if (known.has(preferred)) setActiveTab(preferred);
+  }, [open, preferredGardenId, refreshGitSources]);
+
+  useEffect(() => {
+    onActiveGardenTabChange?.(activeTab);
+  }, [activeTab, onActiveGardenTabChange]);
 
   useEffect(() => {
     const bump = () => setGraphEpoch((n) => n + 1);
@@ -67,15 +174,31 @@ export function GardenBoardModal({
 
   useEffect(() => {
     if (!open) return;
+    if (!activeSource) {
+      setGarden(null);
+      setLoading(false);
+      return;
+    }
     let cancelled = false;
     setLoading(true);
     setError(null);
-    getGarden()
+    activeSource
+      .loadGarden()
       .then((g) => {
-        if (!cancelled) setGarden(g);
+        if (!cancelled) {
+          if (activeSource.kind === "git") {
+            clearSessionGraphOverrides(g.nodes.map((n) => n.id));
+          }
+          setGarden(g);
+        }
       })
       .catch((e) => {
-        if (!cancelled) setError(formatStoreError(e));
+        if (!cancelled) {
+          setGarden(null);
+          setError(
+            activeSource.kind === "git" ? formatGitError(e) : formatStoreError(e)
+          );
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -83,15 +206,13 @@ export function GardenBoardModal({
     return () => {
       cancelled = true;
     };
-  }, [open]);
+  }, [open, activeSource]);
 
   useEffect(() => {
     if (!open) return;
-    // Rehydrate from session when reopening (in case another path mutated it).
     setSelectedOwners(getSessionSelectedOwners());
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      // Link pick mode handles Esc first (cancel rubber-band).
       if (isGardenLinkPickActive()) return;
       onClose();
     };
@@ -100,10 +221,15 @@ export function GardenBoardModal({
   }, [open, onClose]);
 
   const mergedGarden = useMemo(
-    () => (garden ? mergeSessionIntoGarden(garden) : null),
-    // graphEpoch forces re-merge after session link edits / drafts
+    () => {
+      if (!garden) return null;
+      // Samples also pools session drafts; Git boards only apply link edits.
+      return showSamplesBoard
+        ? mergeSessionIntoGarden(garden)
+        : applySessionGraphToGarden(garden);
+    },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [garden, graphEpoch]
+    [garden, graphEpoch, showSamplesBoard]
   );
   const owners = useMemo(
     () => ownersFromGarden(mergedGarden),
@@ -112,8 +238,12 @@ export function GardenBoardModal({
   const selectedSet = useMemo(() => new Set(selectedOwners), [selectedOwners]);
   const showDraftHint = useMemo(
     () =>
-      Boolean(garden && hasSessionDraftsNotInStore(garden.nodes || [])),
-    [garden, graphEpoch]
+      Boolean(
+        showSamplesBoard &&
+          garden &&
+          hasSessionDraftsNotInStore(garden.nodes || [])
+      ),
+    [garden, graphEpoch, showSamplesBoard]
   );
 
   function handleToggleOwner(owner: string) {
@@ -122,7 +252,194 @@ export function GardenBoardModal({
     setSelectedOwners(next);
   }
 
+  async function handleConnect(payload: AddGardenConnectPayload) {
+    setConnecting(true);
+    setConnectError(null);
+    setEmptyRepo(null);
+    let token = "";
+    try {
+      token = await ensureValidStoredPat(
+        payload.token.trim() || getStoredPat() || undefined
+      );
+      const { owner, repo } = parseOwnerRepo(payload.ownerRepo);
+      const gardenId = makeGitGardenId(owner, repo);
+      const prior = listGardenBindings().find((b) => b.id === gardenId);
+      const loaded = await loadPackageRepo(token, owner, repo);
+      // Soft-fail branch create: org PATs may allow Contents read but block createRef.
+      // Gallery still opens from default tip; quiet commits/Sync create the branch later.
+      const workingBranch = await ensureWorkingBranch({
+        token,
+        owner,
+        repo,
+        defaultBranch: loaded.defaultBranch,
+        preferred: prior?.workingBranch ?? null,
+        allowReadFallback: true,
+      });
+      const binding = upsertGardenBinding({
+        id: gardenId,
+        owner,
+        repo,
+        label: `${owner}/${repo}`,
+        defaultBranch: loaded.defaultBranch,
+        workingBranch,
+        openPrNumber: prior?.openPrNumber ?? null,
+      });
+      refreshGitSources();
+      setActiveTab(binding.id);
+      setConnectError(null);
+      setConflictFiles(null);
+      setSyncMessage(
+        workingBranch
+          ? null
+          : "Connected in read mode: GitHub blocked creating a working branch (403 createRef). Board loads from the default branch. Quiet commits/Sync need Contents write (and org fine-grained PAT policy allowing ref creation)."
+      );
+    } catch (e) {
+      if (e instanceof EmptyRepositoryError) {
+        setEmptyRepo({ token, owner: e.owner, repo: e.repo });
+      }
+      setConnectError(formatGitError(e));
+    } finally {
+      setConnecting(false);
+    }
+  }
+
+  async function handleInitializeEmptyRepo(title: string) {
+    if (!emptyRepo) return;
+    const { token, owner, repo } = emptyRepo;
+    setConnecting(true);
+    setConnectError(null);
+    try {
+      await initializeEmptyPackageRepo({ token, owner, repo, title });
+    } catch (e) {
+      setConnectError(formatGitError(e));
+      setConnecting(false);
+      return;
+    }
+    await handleConnect({ token, ownerRepo: `${owner}/${repo}` });
+  }
+
+  async function handleGraphEdited() {
+    if (!activeSource || activeSource.kind !== "git") return;
+    try {
+      await commitGardenGraphEdits(activeSource.id);
+      // Reload so the open pack and later board loads see the committed graph.
+      const g = await activeSource.loadGarden();
+      clearSessionGraphOverrides(g.nodes.map((n) => n.id));
+      setGarden(g);
+      onGardenSynced?.(activeSource.id);
+    } catch (e) {
+      setError(formatGitError(e));
+    }
+  }
+
+  function handleDisconnectActiveGit() {
+    if (!activeSource || activeSource.kind !== "git") return;
+    const id = activeSource.id;
+    clearPackageSnapshot(id);
+    removeGardenBinding(id);
+    setConflictFiles(null);
+    setSyncMessage(null);
+    refreshGitSources();
+    setActiveTab(SAMPLES_GARDEN_ID);
+    setGarden(null);
+    setError(null);
+    onGardenDisconnected?.(id);
+  }
+
+  async function runSyncForActiveGit() {
+    if (!activeSource || activeSource.kind !== "git") return;
+    setSyncing(true);
+    setSyncMessage(null);
+    setError(null);
+    try {
+      const result = await syncLandGarden(activeSource.id);
+      refreshGitSources();
+      if (result.status === "landed") {
+        setConflictFiles(null);
+        setSyncMessage(
+          `Synced onto ${result.defaultBranch} (manifest rebuilt). New working branch: ${result.workingBranch}`
+        );
+        // Reload garden board from the fresh working branch tip.
+        const g = await activeSource.loadGarden();
+        clearSessionGraphOverrides(g.nodes.map((n) => n.id));
+        setGarden(g);
+        onGardenSynced?.(activeSource.id);
+      } else if (result.status === "conflict") {
+        setConflictFiles(result.files);
+        setSyncMessage(result.message);
+      } else if (result.status === "noop") {
+        setConflictFiles(null);
+        setSyncMessage(result.message);
+        if (result.pulled) {
+          const g = await activeSource.loadGarden();
+          clearSessionGraphOverrides(g.nodes.map((n) => n.id));
+          setGarden(g);
+          onGardenSynced?.(activeSource.id);
+        }
+      } else if (result.status === "drift") {
+        setConflictFiles(null);
+        setError(result.message);
+      } else {
+        setSyncMessage(result.message);
+      }
+    } catch (e) {
+      setError(formatGitError(e));
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  async function handleConflictChoose(path: string, side: "ours" | "theirs") {
+    if (!activeSource || activeSource.kind !== "git" || !conflictFiles) return;
+    const row = conflictFiles.find((f) => f.path === path);
+    if (!row) return;
+    const content = side === "ours" ? row.ours : row.theirs;
+    if (content == null) return;
+    setSyncing(true);
+    try {
+      await commitConflictResolution({
+        gardenId: activeSource.id,
+        path,
+        content,
+      });
+      setConflictFiles((prev) =>
+        prev ? prev.filter((f) => f.path !== path) : null
+      );
+      setSyncMessage(`Resolved ${path} with ${side}. Sync again when ready.`);
+    } catch (e) {
+      setError(formatGitError(e));
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  async function handleAbortSync() {
+    if (!activeSource || activeSource.kind !== "git") return;
+    setSyncing(true);
+    try {
+      await abortSyncGarden(activeSource.id);
+      setConflictFiles(null);
+      setSyncMessage(
+        "Sync aborted — PR closed and working branch reset. Pack kept in memory."
+      );
+      refreshGitSources();
+      const g = await activeSource.loadGarden();
+      clearSessionGraphOverrides(g.nodes.map((n) => n.id));
+      setGarden(g);
+    } catch (e) {
+      setError(formatGitError(e));
+    } finally {
+      setSyncing(false);
+    }
+  }
+
   if (!mounted) return null;
+
+  const tabBtn =
+    "px-3 py-1.5 rounded-lg text-xs font-medium transition-colors shrink-0";
+  const tabIdle =
+    "text-text-muted hover:text-text-primary hover:bg-bg-surface-hover";
+  const tabActive = "text-text-primary bg-bg-surface-hover";
 
   return (
     <div
@@ -158,22 +475,107 @@ export function GardenBoardModal({
         onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3 px-5 py-3 border-b border-white/10 shrink-0">
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <h2 className="text-text-primary text-base font-medium">
               System packs gallery
             </h2>
-            <div className="flex items-center gap-2 mt-0.5 min-w-0">
-              <OwnerHighlightDropdown
-                owners={owners}
-                selected={selectedSet}
-                onToggle={handleToggleOwner}
-              />
-              <p className="text-text-muted text-xs truncate">
-                {showDraftHint
-                  ? "Session drafts (◇) appear until refresh · click a pack to open"
-                  : "Click on a pack to open it"}
-              </p>
+            <div
+              className="flex items-center gap-1 mt-2 min-w-0 overflow-x-auto"
+              role="tablist"
+              aria-label="Garden sources"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === SAMPLES_GARDEN_ID}
+                id="garden-tab-samples"
+                className={`${tabBtn} ${
+                  activeTab === SAMPLES_GARDEN_ID ? tabActive : tabIdle
+                }`}
+                onClick={() => setActiveTab(SAMPLES_GARDEN_ID)}
+              >
+                {samplesSource.label}
+              </button>
+              {gitSources.map((src) => (
+                <button
+                  key={src.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === src.id}
+                  id={`garden-tab-${src.id}`}
+                  className={`${tabBtn} ${
+                    activeTab === src.id ? tabActive : tabIdle
+                  }`}
+                  onClick={() => setActiveTab(src.id)}
+                >
+                  {src.label}
+                </button>
+              ))}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === ADD_GARDEN_TAB_ID}
+                aria-label="Add garden"
+                title="Add garden"
+                id="garden-tab-add"
+                className={`${tabBtn} inline-flex items-center justify-center size-8 !px-0 ${
+                  activeTab === ADD_GARDEN_TAB_ID ? tabActive : tabIdle
+                }`}
+                onClick={() => {
+                  setConnectError(null);
+                  setActiveTab(ADD_GARDEN_TAB_ID);
+                }}
+              >
+                <PlusIcon size={16} />
+              </button>
             </div>
+            {showSamplesBoard && (
+              <div className="flex items-center gap-2 mt-2 min-w-0">
+                <OwnerHighlightDropdown
+                  owners={owners}
+                  selected={selectedSet}
+                  onToggle={handleToggleOwner}
+                />
+                <p className="text-text-muted text-xs truncate">
+                  {showDraftHint
+                    ? "Session drafts (◇) appear until refresh · click a pack to open"
+                    : "Click on a pack to open it"}
+                </p>
+              </div>
+            )}
+            {showAddCard && (
+              <p className="text-text-muted text-xs mt-2 truncate">
+                Paste a GitHub PAT and connect an existing package repo
+              </p>
+            )}
+            {showGitBoard && activeSource && (
+              <div className="flex items-center gap-2 mt-2 min-w-0">
+                <OwnerHighlightDropdown
+                  owners={owners}
+                  selected={selectedSet}
+                  onToggle={handleToggleOwner}
+                />
+                <div className="flex-1" />
+                <button
+                  type="button"
+                  disabled={syncing}
+                  onClick={() => void runSyncForActiveGit()}
+                  className="shrink-0 px-2 py-1 rounded-md text-xs text-text-primary bg-white/10 hover:bg-white/15 disabled:opacity-50"
+                  title="Squash-merge working branch onto default"
+                >
+                  {syncing ? "Syncing…" : "Sync"}
+                </button>
+                <button
+                  type="button"
+                  disabled={syncing}
+                  onClick={handleDisconnectActiveGit}
+                  className="shrink-0 px-2 py-1 rounded-md text-xs text-text-muted hover:text-text-primary hover:bg-bg-surface-hover disabled:opacity-50"
+                  title="Disconnect this garden"
+                >
+                  Disconnect
+                </button>
+              </div>
+            )}
           </div>
           <button
             type="button"
@@ -186,46 +588,100 @@ export function GardenBoardModal({
           </button>
         </div>
 
-        <div className="relative flex-1 min-h-0 p-3 flex flex-col">
-          {loading && (
-            <p className="text-text-muted text-sm px-2 py-4">Loading pack</p>
+        <div
+          className="relative flex-1 min-h-0 p-3 flex flex-col"
+          role="tabpanel"
+          aria-labelledby={
+            showAddCard
+              ? "garden-tab-add"
+              : activeSource
+                ? `garden-tab-${activeSource.id}`
+                : "garden-tab-samples"
+          }
+        >
+          {showAddCard && (
+            <AddGardenConnectCard
+              enabled
+              busy={connecting}
+              error={connectError}
+              onConnect={handleConnect}
+              emptyRepo={
+                emptyRepo ? { owner: emptyRepo.owner, repo: emptyRepo.repo } : null
+              }
+              onInitializeEmptyRepo={handleInitializeEmptyRepo}
+            />
           )}
-          {error && !garden && (
-            <p className="text-red-400 text-sm px-2 py-4 whitespace-pre-wrap">
-              {error}
-            </p>
-          )}
-          {error && garden && (
-            <p className="text-red-400 text-sm px-2 pb-2 whitespace-pre-wrap shrink-0">
-              {error}
-            </p>
-          )}
-          {!loading && mergedGarden && (
-            <div className="flex-1 min-h-0">
-              <GardenTopBoard
-                garden={mergedGarden}
-                focusOsnId={focusOsnId}
-                realizing={realizing}
-                realizeVolumeRootId={realizeVolumeRootId}
-                selectedOwners={selectedSet}
-                onOpen={async (selection) => {
-                  setOpening(true);
-                  setError(null);
-                  try {
-                    await onOpenVolume(selection);
-                  } catch (e) {
-                    setError(formatStoreError(e));
-                  } finally {
-                    setOpening(false);
-                  }
-                }}
-              />
-            </div>
-          )}
-          {opening && (
-            <p className="absolute bottom-4 left-6 text-text-muted text-sm">
-              Opening pack
-            </p>
+
+          {showBoard && (
+            <>
+              {loading && (
+                <p className="text-text-muted text-sm px-2 py-4">Loading pack</p>
+              )}
+              {error && !garden && (
+                <p className="text-red-400 text-sm px-2 py-4 whitespace-pre-wrap">
+                  {error}
+                </p>
+              )}
+              {error && garden && (
+                <p className="text-red-400 text-sm px-2 pb-2 whitespace-pre-wrap shrink-0">
+                  {error}
+                </p>
+              )}
+              {showGitBoard && syncMessage && (
+                <p className="text-text-muted text-xs px-2 pb-2 whitespace-pre-wrap shrink-0">
+                  {syncMessage}
+                </p>
+              )}
+              {showGitBoard && conflictFiles && conflictFiles.length > 0 && (
+                <ConflictResolvePanel
+                  files={conflictFiles}
+                  busy={syncing}
+                  onChoose={handleConflictChoose}
+                  onAbort={handleAbortSync}
+                  onRetrySync={runSyncForActiveGit}
+                />
+              )}
+              {!loading && showGitBoard && mergedGarden?.nodes.length === 0 && (
+                <p className="text-text-muted text-sm px-2 py-4 shrink-0">
+                  No volumes yet. Use + in the sidebar to propose one, then Sync.
+                </p>
+              )}
+              {!loading && mergedGarden && (
+                <div className="flex-1 min-h-0">
+                  <GardenTopBoard
+                    garden={mergedGarden}
+                    focusOsnId={focusOsnId}
+                    realizing={realizing && showSamplesBoard}
+                    realizeVolumeRootId={
+                      showSamplesBoard ? realizeVolumeRootId : null
+                    }
+                    selectedOwners={selectedSet}
+                    gardenId={activeSource?.id || SAMPLES_GARDEN_ID}
+                    onGraphEdited={showGitBoard ? handleGraphEdited : undefined}
+                    onOpen={async (selection) => {
+                      setOpening(true);
+                      setError(null);
+                      try {
+                        await onOpenVolume(selection);
+                      } catch (e) {
+                        setError(
+                          showGitBoard
+                            ? formatGitError(e)
+                            : formatStoreError(e)
+                        );
+                      } finally {
+                        setOpening(false);
+                      }
+                    }}
+                  />
+                </div>
+              )}
+              {opening && (
+                <p className="absolute bottom-4 left-6 text-text-muted text-sm">
+                  Opening pack
+                </p>
+              )}
+            </>
           )}
         </div>
       </div>

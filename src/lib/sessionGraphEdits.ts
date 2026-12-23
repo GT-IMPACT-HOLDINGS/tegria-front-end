@@ -10,6 +10,7 @@ import type {
   StoreGardenVolume,
   StoreVolumeEnvelope,
 } from "./osngStoreClient";
+import { buildChildrenIndex, childrenOf, graphForWrite0_4 } from "./osngGraph";
 import {
   SESSION_DRAFT_PACKAGE,
   SESSION_DRAFT_PACKAGE_ID,
@@ -48,12 +49,9 @@ export function subscribeSessionGraph(listener: Listener): () => void {
 }
 
 function cloneGraph(g: NodeGraph | undefined | null): NodeGraph {
+  // Authored child lists are never stored in session overrides (osn/0.4).
   return {
-    parent_osn_ids: [...(g?.parent_osn_ids || [])].map(String),
-    child_osn_ids: [...(g?.child_osn_ids || [])].map(String),
-    standard_ancestor_osn_ids: [...(g?.standard_ancestor_osn_ids || [])].map(
-      String
-    ),
+    ...graphForWrite0_4(g || undefined),
   };
 }
 
@@ -61,17 +59,37 @@ function baselineFromNode(node: {
   id?: string;
   graph?: Partial<NodeGraph> | null;
 }): NodeGraph {
-  return cloneGraph(
-    node.graph
-      ? {
-          parent_osn_ids: (node.graph.parent_osn_ids || []).map(String),
-          child_osn_ids: (node.graph.child_osn_ids || []).map(String),
-          standard_ancestor_osn_ids: (
-            node.graph.standard_ancestor_osn_ids || []
-          ).map(String),
-        }
-      : null
+  return cloneGraph(node.graph || null);
+}
+
+/**
+ * Drop session overrides for these OSNs. Git gardens call this after loading
+ * the working branch: committed links live in YAML, and a stale override would
+ * mask graph changes pulled from teammates.
+ */
+export function clearSessionGraphOverrides(ids: Iterable<string>): void {
+  let changed = false;
+  for (const id of ids) {
+    if (overrides.delete(String(id))) changed = true;
+  }
+  if (changed) notify();
+}
+
+/** Fill runtime-derived child_osn_ids on a node list for UI walks. */
+function withDerivedChildren(nodes: StoreGardenNode[]): StoreGardenNode[] {
+  const index = buildChildrenIndex(
+    nodes.map((n) => ({ id: n.id, graph: effectiveGraph(n) }))
   );
+  return nodes.map((n) => {
+    const g = effectiveGraph(n);
+    return {
+      ...n,
+      graph: {
+        ...g,
+        child_osn_ids: childrenOf(n.id, index),
+      },
+    };
+  });
 }
 
 /** Effective graph for a node (session override or store baseline). */
@@ -173,13 +191,9 @@ export function attachNativeParent(
     return { ok: false, error: "That link would create a native cycle." };
   }
 
-  const parentG = effectiveOf(parent, byId)!;
   childG.parent_osn_ids = [parent];
-  if (!parentG.child_osn_ids.includes(child)) {
-    parentG.child_osn_ids = [...parentG.child_osn_ids, child];
-  }
+  childG.child_osn_ids = [];
   setOverride(child, childG);
-  setOverride(parent, parentG);
   notify();
   return { ok: true };
 }
@@ -193,19 +207,12 @@ export function detachNativeParent(
   if (!byId.has(child)) return { ok: false, error: "OSN not found in garden." };
 
   const childG = effectiveOf(child, byId)!;
-  const parents = [...childG.parent_osn_ids];
-  if (!parents.length) {
+  if (!childG.parent_osn_ids.length) {
     return { ok: false, error: "OSN has no native parent." };
   }
   childG.parent_osn_ids = [];
+  childG.child_osn_ids = [];
   setOverride(child, childG);
-
-  for (const p of parents) {
-    const pG = effectiveOf(p, byId);
-    if (!pG) continue;
-    pG.child_osn_ids = pG.child_osn_ids.filter((c) => c !== child);
-    setOverride(p, pG);
-  }
   notify();
   return { ok: true };
 }
@@ -269,10 +276,11 @@ function rebuildEdges(nodes: StoreGardenNode[]): StoreGardenEdge[] {
     seen.add(key);
     edges.push({ kind, from, to });
   };
+  // Native edges: child → parent stored; board edge is parent → child.
   for (const n of nodes) {
     const g = effectiveGraph(n);
-    for (const child of g.child_osn_ids) {
-      push("native", n.id, child);
+    for (const parent of g.parent_osn_ids) {
+      push("native", parent, n.id);
     }
     for (const std of g.standard_ancestor_osn_ids) {
       push("standard", n.id, std);
@@ -282,7 +290,7 @@ function rebuildEdges(nodes: StoreGardenNode[]): StoreGardenEdge[] {
 }
 
 /**
- * Native volume membership (root + descendants), BFS on effective child_osn_ids.
+ * Native volume membership (root + descendants), BFS on derived children.
  * Mirrors GTIH `collectVolumeMemberIds`.
  */
 export function collectSessionVolumeMemberIds<
@@ -296,6 +304,12 @@ export function collectSessionVolumeMemberIds<
     if (id) byId.set(id, n);
   }
   if (!byId.has(root)) return [];
+  const index = buildChildrenIndex(
+    [...byId.values()].map((n) => ({
+      id: String(n.id || ""),
+      graph: effectiveGraph(n),
+    }))
+  );
   const out: string[] = [];
   const seen = new Set<string>();
   const queue = [root];
@@ -306,7 +320,7 @@ export function collectSessionVolumeMemberIds<
     const node = byId.get(id);
     if (!node) continue;
     out.push(id);
-    for (const child of effectiveGraph(node).child_osn_ids) {
+    for (const child of childrenOf(id, index)) {
       if (byId.has(child) && !seen.has(child)) queue.push(child);
     }
   }
@@ -334,13 +348,21 @@ function rebuildVolumes(nodes: StoreGardenNode[]): StoreGardenVolume[] {
   return volumes;
 }
 
+/** Git garden with session graph edits applied (no Samples drafts). */
+export function applySessionGraphToGarden(garden: StoreGarden): StoreGarden {
+  const nodes = withDerivedChildren(garden.nodes);
+  return {
+    ...garden,
+    nodes,
+    edges: rebuildEdges(nodes),
+    volumes: rebuildVolumes(nodes),
+  };
+}
+
 /** Garden with session drafts + graph edits applied (nodes + edges + volumes). */
 export function mergeSessionIntoGarden(garden: StoreGarden): StoreGarden {
   const pooled = unionGardenNodesWithDrafts(garden.nodes);
-  const nodes = pooled.map((n) => ({
-    ...n,
-    graph: effectiveGraph(n),
-  }));
+  const nodes = withDerivedChildren(pooled);
   const hasDraftVolume = nodes.some(
     (n) =>
       effectiveGraph(n).parent_osn_ids.length === 0 &&
@@ -388,12 +410,29 @@ export function envelopeFromSessionPool(
 export function applySessionGraphToNodes<
   T extends { id?: string; graph?: Partial<NodeGraph> | null }
 >(nodes: T[]): T[] {
-  return nodes.map((n) => {
+  const patched = nodes.map((n) => {
     const id = String(n.id || "");
     if (!id) return n;
     return {
       ...n,
       graph: effectiveGraph(n),
+    };
+  });
+  const index = buildChildrenIndex(
+    patched.map((n) => ({
+      id: String(n.id || ""),
+      graph: n.graph || undefined,
+    }))
+  );
+  return patched.map((n) => {
+    const id = String(n.id || "");
+    if (!id || !n.graph) return n;
+    return {
+      ...n,
+      graph: {
+        ...n.graph,
+        child_osn_ids: childrenOf(id, index),
+      },
     };
   });
 }

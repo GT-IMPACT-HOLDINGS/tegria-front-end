@@ -8,6 +8,7 @@ import type {
   StoreGardenNode,
   StorePackageManifest,
 } from "./osngStoreClient";
+import { graphForWrite0_4 } from "./osngGraph";
 import type { OsngNode, OsngPack } from "./packSession";
 
 /** Synthetic package id for volumes that exist only in this browser session. */
@@ -44,14 +45,8 @@ export function isSessionDraftPackageId(
 }
 
 function leanGraph(node: OsngNode | StoreGardenNode): StoreGardenNode["graph"] {
-  const g = node.graph || {};
-  return {
-    parent_osn_ids: [...(g.parent_osn_ids || [])].map(String),
-    child_osn_ids: [...(g.child_osn_ids || [])].map(String),
-    standard_ancestor_osn_ids: [...(g.standard_ancestor_osn_ids || [])].map(
-      String
-    ),
-  };
+  // Drafts store parent+standard only; children are derived at garden merge.
+  return graphForWrite0_4(node.graph || undefined);
 }
 
 function leanFromPackNode(node: OsngNode): StoreGardenNode | null {

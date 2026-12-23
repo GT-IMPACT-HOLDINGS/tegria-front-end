@@ -5,7 +5,26 @@
 
 import { resolveOsngStoreBaseUrl } from "../deployTarget";
 
+/** OSN inventory row in manifest_version >= 2 (path + relationship mirror). */
+export type StoreManifestOsnEntry = {
+  id: string;
+  /** Repo-relative path to the `*.osn.yaml` file. */
+  path: string;
+  graph?: {
+    parent_osn_ids: string[];
+    /** Runtime-derived only (osn/0.4); not authored YAML. */
+    child_osn_ids: string[];
+    standard_ancestor_osn_ids: string[];
+  };
+};
+
 export type StorePackageManifest = {
+  /**
+   * Schema version. Missing / 1 = legacy package descriptor (no integrity
+   * inventory). >= 2 = inventory + relationship mirror; Tegria dual-writes and
+   * alarms on drift vs YAML.
+   */
+  manifest_version?: number;
   id: string;
   title: string;
   description?: string;
@@ -13,6 +32,8 @@ export type StorePackageManifest = {
   root_osn_id: string;
   target_tool_profile?: string | null;
   medium?: string | null;
+  /** Present when manifest_version >= 2. */
+  osns?: StoreManifestOsnEntry[];
 };
 
 export type StoreGardenNode = {
@@ -22,6 +43,7 @@ export type StoreGardenNode = {
   owner?: string;
   graph: {
     parent_osn_ids: string[];
+    /** Runtime-derived children for board/tree walks — not authoritative YAML. */
     child_osn_ids: string[];
     standard_ancestor_osn_ids: string[];
   };

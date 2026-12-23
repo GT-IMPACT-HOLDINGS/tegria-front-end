@@ -4,6 +4,7 @@
  */
 
 import { resolveGtihAbsoluteUrl } from "../deployTarget";
+import { buildChildrenIndex, childrenOf } from "./osngGraph";
 
 export type OsngNode = Record<string, unknown> & {
   id?: string;
@@ -22,6 +23,17 @@ export type OsngPack = {
   root_osn_id: string;
   nodes: OsngNode[];
 };
+
+/** Samples garden id — packs opened from here are not Git-writable. */
+export const PACK_GARDEN_SAMPLES = "samples";
+
+/** True when packGardenId refers to a connected Git garden (Phase 4+ writes). */
+export function isGitPackGardenId(
+  packGardenId: string | null | undefined
+): boolean {
+  const id = String(packGardenId || "").trim();
+  return Boolean(id) && id !== PACK_GARDEN_SAMPLES;
+}
 
 /**
  * Default Lexiom profile / gallery medium for Tegria ephemeral packs.
@@ -105,6 +117,7 @@ export function nativeMemberIds(pack: OsngPack | null): string[] {
     ? pack.root_osn_id
     : [...byId.keys()][0];
   if (!root) return [];
+  const index = buildChildrenIndex(byId.values());
   const out: string[] = [];
   const seen = new Set<string>();
   const queue = [root];
@@ -115,10 +128,7 @@ export function nativeMemberIds(pack: OsngPack | null): string[] {
     const node = byId.get(id);
     if (!node) continue;
     out.push(id);
-    const kids = Array.isArray(node.graph?.child_osn_ids)
-      ? node.graph.child_osn_ids.map(String)
-      : [];
-    for (const child of kids) {
+    for (const child of childrenOf(id, index)) {
       if (byId.has(child) && !seen.has(child)) queue.push(child);
     }
   }

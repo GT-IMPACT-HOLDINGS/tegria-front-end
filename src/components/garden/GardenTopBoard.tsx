@@ -42,12 +42,16 @@ type LinkMode =
   | { kind: "detach_standard"; fromId: string };
 
 export type GardenOpenSelection = {
+  /** Gallery tab / GardenSource id this open came from (Samples or git:…). */
+  gardenId: string;
   volumeRootId: string;
   focusOsnId: string;
 };
 
 interface GardenTopBoardProps {
   garden: StoreGarden;
+  /** Active gallery source id — stamped onto every open selection. */
+  gardenId: string;
   onOpen: (selection: GardenOpenSelection) => void | Promise<void>;
   /**
    * Cockpit-focused OSN — volume halos that participate in that OSN's home
@@ -60,6 +64,8 @@ interface GardenTopBoardProps {
   realizeVolumeRootId?: string | null;
   /** Owners whose OSN titles should use stable highlight colors. */
   selectedOwners?: Set<string>;
+  /** Fired after a link attach/detach succeeds in the board. */
+  onGraphEdited?: () => void;
 }
 
 /** Volume roots that contain ≥1 OSN in the cited-spec cone of `seedRootId`. */
@@ -307,11 +313,13 @@ function segmentExitsCircleFromStart(
 
 export function GardenTopBoard({
   garden,
+  gardenId,
   onOpen,
   focusOsnId = "",
   realizing = false,
   realizeVolumeRootId = null,
   selectedOwners,
+  onGraphEdited,
 }: GardenTopBoardProps) {
   const highlightOwners = selectedOwners ?? EMPTY_OWNER_SET;
   const containerRef = useRef<HTMLDivElement>(null);
@@ -658,21 +666,22 @@ export function GardenTopBoard({
       }
       setLinkError(null);
       clearLinkMode();
+      onGraphEdited?.();
       return true;
     },
-    [clearLinkMode, garden, linkMode]
+    [clearLinkMode, garden, linkMode, onGraphEdited]
   );
 
   const openIfNotPanning = useCallback(
-    (selection: GardenOpenSelection) => {
+    (selection: Omit<GardenOpenSelection, "gardenId">) => {
       if (suppressClickRef.current) return;
       if (linkMode) {
         completeLinkPick(selection.focusOsnId);
         return;
       }
-      void onOpen(selection);
+      void onOpen({ ...selection, gardenId });
     },
-    [completeLinkPick, linkMode, onOpen]
+    [completeLinkPick, gardenId, linkMode, onOpen]
   );
 
   const handleContextAction = useCallback(
@@ -683,6 +692,7 @@ export function GardenTopBoard({
       setLinkError(null);
       if (action === "detach_native") {
         const result = detachNativeParent(osnId, garden);
+        if (result.ok) onGraphEdited?.();
         if (!result.ok) setLinkError(result.error);
         return;
       }
@@ -699,7 +709,7 @@ export function GardenTopBoard({
       const hit = nodeIndex.get(osnId);
       if (hit) setCursorBoard({ ...hit.point });
     },
-    [contextMenu, garden, nodeIndex]
+    [contextMenu, garden, nodeIndex, onGraphEdited]
   );
 
   useEffect(() => {

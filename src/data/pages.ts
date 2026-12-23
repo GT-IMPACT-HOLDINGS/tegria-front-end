@@ -1,3 +1,5 @@
+import { buildChildrenIndex, childrenOf } from "../lib/osngGraph";
+
 export interface PageSection {
   anchorId?: string;
   heading: string;
@@ -171,9 +173,14 @@ export function mapOsngEnvelopeToTegria(
 
   const tree: TreeItem[] = [];
   if (rootId) {
+    const childIndex = buildChildrenIndex(
+      [...byId.entries()].map(([id, raw]) => ({
+        id,
+        graph: graphOf(raw),
+      }))
+    );
     const visit = (id: string, depth: number, parentId?: string) => {
       if (!pages[id]) return;
-      const raw = byId.get(id) || {};
       tree.push({
         id,
         label: pages[id].title,
@@ -182,7 +189,7 @@ export function mapOsngEnvelopeToTegria(
         depth,
         parentId,
       });
-      const kids = graphOf(raw).child_osn_ids.filter((c) => pages[c]);
+      const kids = childrenOf(id, childIndex).filter((c) => pages[c]);
       kids.forEach((childId) => visit(childId, depth + 1, id));
     };
     visit(rootId, 0);
