@@ -10,6 +10,8 @@ export type OsngNode = Record<string, unknown> & {
   id?: string;
   title?: string;
   owner?: string;
+  /** GitHub account id of the owner. Present only when the OSN is owned. */
+  owner_github_id?: number;
   output_spec?: string;
   success_evidences?: unknown[];
   graph?: {

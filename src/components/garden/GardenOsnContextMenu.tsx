@@ -10,9 +10,14 @@ interface GardenOsnContextMenuProps {
   osnTitle: string;
   hasNativeParent: boolean;
   hasStandardAncestors: boolean;
+  /** Ownership gate: link edits live on this (descendant) OSN's YAML. */
+  readOnly?: boolean;
   onAction: (action: GardenContextAction) => void;
   onClose: () => void;
 }
+
+const ITEM_CLASS =
+  "w-full text-left px-3 py-1.5 text-text-primary hover:bg-bg-surface-hover disabled:opacity-40 disabled:hover:bg-transparent disabled:cursor-not-allowed";
 
 export function GardenOsnContextMenu({
   x,
@@ -20,6 +25,7 @@ export function GardenOsnContextMenu({
   osnTitle,
   hasNativeParent,
   hasStandardAncestors,
+  readOnly = false,
   onAction,
   onClose,
 }: GardenOsnContextMenuProps) {
@@ -35,11 +41,17 @@ export function GardenOsnContextMenu({
         <div className="px-3 py-1.5 text-xs text-text-muted truncate border-b border-white/5 mb-1">
           {osnTitle}
         </div>
+        {readOnly ? (
+          <div className="px-3 py-1 text-xs text-text-muted">
+            Owned by someone else. Links are read-only.
+          </div>
+        ) : null}
         {!hasNativeParent ? (
           <button
             type="button"
             role="menuitem"
-            className="w-full text-left px-3 py-1.5 text-text-primary hover:bg-bg-surface-hover"
+            disabled={readOnly}
+            className={ITEM_CLASS}
             onClick={() => onAction("attach_native")}
           >
             Link to native parent…
@@ -48,7 +60,8 @@ export function GardenOsnContextMenu({
           <button
             type="button"
             role="menuitem"
-            className="w-full text-left px-3 py-1.5 text-text-primary hover:bg-bg-surface-hover"
+            disabled={readOnly}
+            className={ITEM_CLASS}
             onClick={() => onAction("detach_native")}
           >
             Detach native ancestor
@@ -57,7 +70,8 @@ export function GardenOsnContextMenu({
         <button
           type="button"
           role="menuitem"
-          className="w-full text-left px-3 py-1.5 text-text-primary hover:bg-bg-surface-hover"
+          disabled={readOnly}
+          className={ITEM_CLASS}
           onClick={() => onAction("attach_standard")}
         >
           Cite standard ancestor…
@@ -66,7 +80,8 @@ export function GardenOsnContextMenu({
           <button
             type="button"
             role="menuitem"
-            className="w-full text-left px-3 py-1.5 text-text-primary hover:bg-bg-surface-hover"
+            disabled={readOnly}
+            className={ITEM_CLASS}
             onClick={() => onAction("detach_standard")}
           >
             Detach standard ancestor…

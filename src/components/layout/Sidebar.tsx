@@ -23,6 +23,8 @@ interface SidebarProps {
   busy?: boolean;
   volumeMark?: "hidden" | "pending" | "approved";
   volumeRootId?: string | null;
+  /** Ownership gate: false mutes the OSN label (owned by someone else). */
+  canEditOsn?: (osnId: string) => boolean;
 }
 
 export function Sidebar({
@@ -40,6 +42,7 @@ export function Sidebar({
   busy = false,
   volumeMark = "hidden",
   volumeRootId = null,
+  canEditOsn,
 }: SidebarProps) {
   const actionsDisabled = busy || realizing || reverseEngineering;
 
@@ -215,8 +218,22 @@ export function Sidebar({
               )}
 
               <StatusIndicator status={item.status ?? "draft"} size={16} />
-              <span className="text-text-white font-medium text-sm flex-1 truncate">
+              <span
+                className={`font-medium text-sm flex-1 truncate ${
+                  canEditOsn && !canEditOsn(item.id)
+                    ? "text-text-muted"
+                    : "text-text-white"
+                }`}
+              >
                 {item.label}
+                {item.ownerLogin ? (
+                  <span
+                    className="ml-2 text-text-muted font-normal text-xs"
+                    title={`Owned by ${item.ownerLogin}`}
+                  >
+                    {item.ownerLogin}
+                  </span>
+                ) : null}
               </span>
               {showVolumeMark ? (
                 <span className="mr-3 shrink-0" title="Volume approval">

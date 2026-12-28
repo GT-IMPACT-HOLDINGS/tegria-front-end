@@ -1,12 +1,15 @@
 import { Avatar } from "../ui/Avatar";
 import { BellIcon, CubeIcon, SearchIcon, TergiaLogo } from "../icons";
+import type { GitHubIdentity } from "../../lib/git/githubPatAuth";
 
 interface TopBarProps {
   chatOpen: boolean;
   onToggleChat: () => void;
+  /** GitHub account behind the stored PAT; null when no garden token is stored. */
+  me?: GitHubIdentity | null;
 }
 
-export function TopBar({ chatOpen, onToggleChat }: TopBarProps) {
+export function TopBar({ chatOpen, onToggleChat, me = null }: TopBarProps) {
   return (
     <header className="flex h-[60px] items-center justify-between px-6 bg-bg-primary">
       <div className="flex items-center gap-2">
@@ -72,7 +75,13 @@ export function TopBar({ chatOpen, onToggleChat }: TopBarProps) {
           <BellIcon size={24} />
         </button>
 
-        <Avatar initials="A" size={38} />
+        <span title={me ? me.name || me.login : undefined} className="flex">
+          <Avatar
+            initials={me ? me.login.slice(0, 1).toUpperCase() : "A"}
+            src={me?.avatar_url || undefined}
+            size={38}
+          />
+        </span>
       </div>
     </header>
   );

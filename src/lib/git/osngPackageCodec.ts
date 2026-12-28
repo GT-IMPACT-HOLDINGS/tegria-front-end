@@ -45,6 +45,7 @@ export type RawOsn = Record<string, unknown> & {
   schema_version?: unknown;
   title?: string;
   owner?: unknown;
+  owner_github_id?: unknown;
   output_spec?: unknown;
   success_evidences?: unknown;
   graph?: {
@@ -165,10 +166,20 @@ function packRelevantFingerprint(osn: RawOsn | OsngNode): string {
   return JSON.stringify({
     title: typeof osn.title === "string" ? osn.title : "",
     owner: typeof osn.owner === "string" ? osn.owner : "",
+    owner_github_id: finiteGithubId(osn.owner_github_id),
     output_spec: osn.output_spec ?? "",
     success_evidences: osn.success_evidences ?? [],
     graph: graphForWrite0_4(graph),
   });
+}
+
+/** Finite numeric GitHub id, or null when the OSN is unowned. */
+export function finiteGithubId(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() && Number.isFinite(Number(value))) {
+    return Number(value);
+  }
+  return null;
 }
 
 /**
@@ -218,17 +229,27 @@ export function packageFileUpdatesFromPack(args: {
   fileNameById: Map<string, string>;
   /** Prior committed text by path (for diff); missing → treat as new */
   priorTextByPath?: Record<string, string>;
+  /**
+   * Ownership backstop: when set, OSNs whose on-disk YAML is owned
+   * (`owner_github_id`) by a different GitHub account are never rewritten.
+   */
+  actorGithubId?: number | null;
 }): { updates: PackageFileUpdate[]; changedIds: string[]; manifest: StorePackageManifest } {
   const prior = args.priorTextByPath || {};
   const updates: PackageFileUpdate[] = [];
   const changedIds: string[] = [];
   const nextById = new Map(args.byId);
   const nextNames = new Map(args.fileNameById);
+  const actor =
+    typeof args.actorGithubId === "number" && Number.isFinite(args.actorGithubId)
+      ? args.actorGithubId
+      : null;
 
   for (const node of args.pack.nodes || []) {
     const id = String(node.id || "").trim();
     if (!id || !OSN_ID_RE.test(id)) continue;
     const existing = nextById.get(id);
+    if (actor != null && existing && ownedByOther(existing, actor)) continue;
     const merged = mergePackNodeIntoRaw(existing, node);
     const path = nextNames.get(id) || defaultOsnYamlFileName(id);
     nextById.set(id, merged);
@@ -389,6 +410,17 @@ export function collectVolumeMemberIds(
   return out;
 }
 
+/** True when the on-disk OSN is owned by a GitHub account other than `actor`. */
+export function ownedByOther(osn: RawOsn, actor: number): boolean {
+  const id = finiteGithubId(osn.owner_github_id);
+  return id != null && id !== actor;
+}
+
+function ownedGithubId(osn: RawOsn): { owner_github_id: number } | Record<string, never> {
+  const id = finiteGithubId(osn.owner_github_id);
+  return id == null ? {} : { owner_github_id: id };
+}
+
 function leanNode(
   osn: RawOsn,
   packageId: string,
@@ -400,6 +432,7 @@ function leanNode(
     title: labelFromOsn(osn),
     package_id: packageId,
     owner: typeof osn.owner === "string" ? osn.owner : "",
+    ...ownedGithubId(osn),
     graph: {
       parent_osn_ids: parentsOf(osn),
       child_osn_ids: derivedChildrenOf(id, childrenIndex),

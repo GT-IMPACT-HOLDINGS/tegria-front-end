@@ -31,6 +31,11 @@ interface DocumentViewProps {
     text: string
   ) => void;
   onOpenEvidence?: (osnId: string) => void;
+  /**
+   * Ownership gate: false makes an OSN's outcome text read-only.
+   * Omitted = every OSN is editable (Samples, drafts).
+   */
+  canEditOsn?: (osnId: string) => boolean;
 }
 
 function EditableBlock({
@@ -38,6 +43,7 @@ function EditableBlock({
   className,
   tag: Tag = "p",
   quoteHighlights = [],
+  readOnly = false,
   onCommit,
 }: {
   pageId: string;
@@ -46,6 +52,7 @@ function EditableBlock({
   className?: string;
   tag?: "p" | "h1" | "h2" | "h3" | "li" | "span";
   quoteHighlights?: string[];
+  readOnly?: boolean;
   onCommit?: (text: string) => void;
 }) {
   const ref = useRef<HTMLElement>(null);
@@ -73,25 +80,29 @@ function EditableBlock({
   }, [paintKey, defaultText, quoteHighlights, editing]);
 
   const handleFocus = useCallback(() => {
+    if (readOnly) return;
     setEditing(true);
     if (ref.current) ref.current.textContent = defaultText;
-  }, [defaultText]);
+  }, [defaultText, readOnly]);
 
   const handleBlur = useCallback(() => {
     setEditing(false);
+    if (readOnly) return;
     if (!ref.current) return;
     const text = ref.current.innerText;
     onCommit?.(text);
-  }, [onCommit]);
+  }, [onCommit, readOnly]);
 
   return (
     <Tag
       ref={ref as never}
-      contentEditable
+      contentEditable={!readOnly}
       suppressContentEditableWarning
       onFocus={handleFocus}
       onBlur={handleBlur}
-      className={`outline-none rounded-sm focus:ring-1 focus:ring-border-default/30 px-1 -mx-1 ${className ?? ""}`}
+      className={`outline-none rounded-sm focus:ring-1 focus:ring-border-default/30 px-1 -mx-1 ${
+        readOnly ? "cursor-default" : ""
+      } ${className ?? ""}`}
     />
   );
 }
@@ -100,17 +111,24 @@ function OsnArticle({
   page,
   samples,
   quoteHighlights = [],
+  readOnly = false,
   onOutcomeEdit,
   onOpenEvidence,
 }: {
   page: PageData;
   samples: Record<string, SessionSample>;
   quoteHighlights?: string[];
+  /** Ownership gate: outcome text of this OSN cannot be edited. */
+  readOnly?: boolean;
   onOutcomeEdit?: DocumentViewProps["onOutcomeEdit"];
   onOpenEvidence?: DocumentViewProps["onOpenEvidence"];
 }) {
   const sample = samples[page.id];
   const doe = doePresentation(sample);
+  // Read-only (owned by someone else): every text tone drops to muted gray.
+  const strong = readOnly ? "text-text-muted" : "text-text-primary";
+  const body = readOnly ? "text-text-muted" : "text-text-secondary";
+  const quote = readOnly ? "text-text-muted" : "text-text-quote";
 
   return (
     <article
@@ -122,9 +140,15 @@ function OsnArticle({
         blockId="title"
         defaultText={page.title}
         tag="h1"
-        className="text-text-primary font-bold text-[34px] overflow-hidden"
+        className={`${strong} font-bold text-[34px] overflow-hidden`}
         quoteHighlights={quoteHighlights}
+        readOnly={readOnly}
       />
+      {readOnly && page.ownerLogin ? (
+        <p className="text-text-muted text-xs -mt-8">
+          Owned by {page.ownerLogin}. Read-only for you.
+        </p>
+      ) : null}
 
       {page.sections.map((section, si) => {
         const isDoe =
@@ -146,8 +170,9 @@ function OsnArticle({
                 blockId={`s${si}-heading`}
                 defaultText={section.heading}
                 tag="h3"
-                className="text-text-primary font-semibold text-lg"
+                className={`${strong} font-semibold text-lg`}
                 quoteHighlights={quoteHighlights}
+                readOnly={readOnly}
               />
               {isDoe ? (
                 <button
@@ -191,8 +216,9 @@ function OsnArticle({
                     pageId={page.id}
                     blockId={blockId}
                     defaultText={block.text}
-                    className="text-text-secondary text-[14.5px] leading-relaxed"
+                    className={`${body} text-[14.5px] leading-relaxed`}
                     quoteHighlights={quoteHighlights}
+                    readOnly={readOnly}
                     onCommit={
                       isSpec
                         ? (text) =>
@@ -213,8 +239,9 @@ function OsnArticle({
                     blockId={blockId}
                     defaultText={block.text}
                     tag="li"
-                    className="text-text-secondary text-[14.5px] leading-relaxed list-disc ml-5"
+                    className={`${body} text-[14.5px] leading-relaxed list-disc ml-5`}
                     quoteHighlights={quoteHighlights}
+                    readOnly={readOnly}
                     onCommit={
                       isDoe && bi === 0
                         ? (text) => onOutcomeEdit?.(page.id, "doe", text)
@@ -228,11 +255,11 @@ function OsnArticle({
                 return (
                   <div
                     key={bi}
-                    contentEditable
+                    contentEditable={!readOnly}
                     suppressContentEditableWarning
-                    className="text-text-secondary text-[14.5px] leading-relaxed outline-none rounded-sm focus:ring-1 focus:ring-border-default/30 px-1 -mx-1"
+                    className={`${body} text-[14.5px] leading-relaxed outline-none rounded-sm focus:ring-1 focus:ring-border-default/30 px-1 -mx-1`}
                     dangerouslySetInnerHTML={{
-                      __html: `<strong class="text-text-primary font-semibold">${block.label}</strong> ${block.text}`,
+                      __html: `<strong class="${strong} font-semibold">${block.label}</strong> ${block.text}`,
                     }}
                   />
                 );
@@ -245,8 +272,9 @@ function OsnArticle({
                     pageId={page.id}
                     blockId={blockId}
                     defaultText={block.text}
-                    className="text-text-quote text-[14.5px] leading-relaxed italic"
+                    className={`${quote} text-[14.5px] leading-relaxed italic`}
                     quoteHighlights={quoteHighlights}
+                    readOnly={readOnly}
                   />
                 );
               }
@@ -273,6 +301,7 @@ export function DocumentView({
   onPageFocus,
   onOutcomeEdit,
   onOpenEvidence,
+  canEditOsn,
 }: DocumentViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const ignoreSpyUntilRef = useRef(0);
@@ -413,6 +442,8 @@ export function DocumentView({
 
   const headerPage = pages[pageId] || pages[orderedIds[0]];
   const crumb = headerPage?.breadcrumb || [];
+  const headerReadOnly =
+    !!headerPage && !!canEditOsn && !canEditOsn(headerPage.id);
 
   return (
     <div
@@ -432,12 +463,22 @@ export function DocumentView({
                 <span
                   className={
                     i === crumb.length - 1
-                      ? "text-text-white"
+                      ? headerReadOnly
+                        ? "text-text-muted"
+                        : "text-text-white"
                       : "text-text-breadcrumb"
                   }
                 >
                   {c}
                 </span>
+                {i === crumb.length - 1 && headerPage?.ownerLogin ? (
+                  <span
+                    className="text-text-muted text-xs font-normal"
+                    title={`Owned by ${headerPage.ownerLogin}`}
+                  >
+                    {headerPage.ownerLogin}
+                  </span>
+                ) : null}
               </span>
             ))}
           </div>
@@ -477,6 +518,7 @@ export function DocumentView({
                     page={p}
                     samples={samples}
                     quoteHighlights={quoteHighlights}
+                    readOnly={canEditOsn ? !canEditOsn(p.id) : false}
                     onOutcomeEdit={onOutcomeEdit}
                     onOpenEvidence={onOpenEvidence}
                   />

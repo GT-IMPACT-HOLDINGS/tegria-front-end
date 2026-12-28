@@ -32,18 +32,30 @@ import {
   resolveGtihAbsoluteUrl,
   subgraphIds,
 } from "../../lib/gtihClient";
+import { actorFor } from "../../lib/actorContext";
 import {
   SAMPLES_GARDEN_ID,
   type GardenSourceId,
 } from "../../lib/gardenSource";
 import { adoptPackIntoGarden } from "../../lib/git/adoptPack";
+import {
+  getStoredIdentity,
+  onIdentityChange,
+  refreshIdentity,
+  type GitHubIdentity,
+} from "../../lib/git/githubPatAuth";
 import { listGardenBindings } from "../../lib/git/gardenBindings";
 import { createGitHubPackageGardenSource } from "../../lib/git/gitHubGardenSource";
-import { formatGitError } from "../../lib/git/githubPackageRepo";
+import {
+  formatGitError,
+  volumeFromLoaded,
+} from "../../lib/git/githubPackageRepo";
 import {
   flushPendingQuietCommit,
+  getPackageSnapshot,
   requestQuietCommit as enqueueQuietCommit,
 } from "../../lib/git/quietCommitScheduler";
+import { graphForWrite0_4 } from "../../lib/osngGraph";
 import { getGarden, getVolume } from "../../lib/osngStoreClient";
 import {
   isGitPackGardenId,
@@ -51,8 +63,10 @@ import {
 import { registerSessionDraftPack } from "../../lib/sessionGardenDrafts";
 import {
   applySessionToVolumeEnvelope,
+  effectiveGraph,
   envelopeFromSessionPool,
   mergeSessionIntoGarden,
+  type NodeGraph,
 } from "../../lib/sessionGraphEdits";
 import {
   appendProgressLine,
@@ -67,6 +81,7 @@ import {
   ensurePackRealizeProfile,
   markInvolvedEarlier,
   nativeMemberIds,
+  nodeById,
   packNodeIds,
   replaceRunSamples,
   samplesFromRun,
@@ -76,6 +91,12 @@ import {
   type SessionSample,
 } from "../../lib/packSession";
 import { extractMarkdownBlockquotes } from "../../lib/osnQuoteHighlight";
+import {
+  blockedEditNote,
+  canMutateOsn,
+  reconcileEditTurn,
+  stampOwner,
+} from "../../lib/ownership";
 import type { OpenOsnFromChat } from "../../lib/osnTitleLinks";
 
 const CHAT_TITLE_NEW_VOLUME = "agentive delegation";
@@ -113,6 +134,12 @@ export function MainLayout() {
    * Git id → auto-adopt after propose; samples/null → session draft on Samples.
    */
   const pendingCreateGardenIdRef = useRef<GardenSourceId | null>(null);
+  /**
+   * How the current unbound draft was created. Only "intent" (Sidebar +)
+   * drafts are stamped with the adopter's ownership; "codebase"
+   * (reverse-engineer) ownership is deferred to v0.2.
+   */
+  const draftOriginRef = useRef<"intent" | "codebase" | null>(null);
   const [treeStatus, setTreeStatus] = useState<"draft" | "ready">("draft");
   const treeStatusRef = useRef<"draft" | "ready">(treeStatus);
   treeStatusRef.current = treeStatus;
@@ -137,6 +164,16 @@ export function MainLayout() {
   /** True while waiting out the pre-modal dim before setting a modal open. */
   const [modalPending, setModalPending] = useState(false);
   const [reverseEngineerOpen, setReverseEngineerOpen] = useState(false);
+  /** GitHub account behind the stored PAT — the Tegria user for ownership. */
+  const [me, setMe] = useState<GitHubIdentity | null>(() => getStoredIdentity());
+  const meRef = useRef<GitHubIdentity | null>(me);
+  meRef.current = me;
+
+  useEffect(() => {
+    const unsubscribe = onIdentityChange(() => setMe(getStoredIdentity()));
+    void refreshIdentity().then((id) => setMe(id));
+    return unsubscribe;
+  }, []);
 
   const adoptPack = useCallback(
     (
@@ -240,6 +277,7 @@ export function MainLayout() {
     packRef.current = null;
     setPackGardenId(null);
     setTreeStatus("draft");
+    draftOriginRef.current = null;
     setPriorRunId(null);
   }, [flushQuietCommitNow]);
 
@@ -356,9 +394,62 @@ export function MainLayout() {
     [adoptPack, flushQuietCommitNow]
   );
 
+  /**
+   * Gallery link edit on the open pack's Git garden: re-derive the volume from
+   * the in-memory branch snapshot + session graph edit, without waiting for Git.
+   * Existing pack nodes keep their content; only graph and membership change.
+   */
+  const applyGardenGraphEditLocally = useCallback(
+    (gardenId: string) => {
+      const current = packRef.current;
+      if (!current || packGardenIdRef.current !== gardenId) return;
+      const snap = getPackageSnapshot(gardenId);
+      if (!snap) return;
+      const byId = new Map(snap.byId);
+      for (const [id, raw] of snap.byId) {
+        const graph = effectiveGraph({ id, graph: raw.graph as NodeGraph | null });
+        byId.set(id, { ...raw, graph: graphForWrite0_4(graph) });
+      }
+      const rebuilt = packFromEnvelope(
+        volumeFromLoaded({ ...snap, byId }, current.root_osn_id)
+      );
+      if (!rebuilt) return;
+      const prior = new Map(
+        (current.nodes || []).map((n) => [String(n.id || ""), n])
+      );
+      const nodes = (rebuilt.nodes || []).map((n) => {
+        const kept = prior.get(String(n.id || ""));
+        return kept ? { ...kept, graph: n.graph } : n;
+      });
+      adoptPack({ ...current, nodes }, { status: "ready" });
+    },
+    [adoptPack]
+  );
+
   /** Field blur from DocumentView EditableBlock — ends the editing session. */
+  /** Ownership gate for the open cockpit pack (Git gardens only). */
+  const canEditOsn = useCallback(
+    (osnId: string): boolean => {
+      const current = packRef.current;
+      if (!current) return true;
+      return canMutateOsn(
+        nodeById(current, osnId),
+        meRef.current,
+        isGitPackGardenId(packGardenIdRef.current)
+      );
+    },
+    []
+  );
+
+  /** GT3 usage attribution for the open pack: current user + its Git garden repo. */
+  const getActor = useCallback(
+    () => actorFor(meRef.current, packGardenIdRef.current),
+    []
+  );
+
   const handleOutcomeEdit = useCallback(
     (osnId: string, field: "output_spec" | "doe", text: string) => {
+      if (!canEditOsn(osnId)) return;
       setPack((prev) => {
         if (!prev) return prev;
         const next = withOutcomeText(prev, osnId, field, text);
@@ -374,7 +465,7 @@ export function MainLayout() {
         return next;
       });
     },
-    [flushQuietCommitNow, treeStatus]
+    [canEditOsn, flushQuietCommitNow, treeStatus]
   );
 
   const handleProposeOrEdit = useCallback(
@@ -393,6 +484,7 @@ export function MainLayout() {
               medium: DEFAULT_EPHEMERAL_PROPOSE_MEDIUM,
             },
             {
+              actor: actorFor(meRef.current, pendingCreateGardenIdRef.current),
               onLog: (line) => {
                 const live = liveHanumanLog(line);
                 if (!live) return;
@@ -405,10 +497,16 @@ export function MainLayout() {
               },
             }
           );
-          const next = packFromEnvelope(envelope);
-          if (!next) throw new Error("Propose returned an empty envelope");
+          const proposed = packFromEnvelope(envelope);
+          if (!proposed) throw new Error("Propose returned an empty envelope");
           const createTarget = pendingCreateGardenIdRef.current;
           pendingCreateGardenIdRef.current = null;
+          const creator = meRef.current;
+          // Git-garden "+": the user who pressed + owns every proposed OSN.
+          const next =
+            createTarget && isGitPackGardenId(createTarget) && creator
+              ? stampOwner(proposed, creator)
+              : proposed;
           if (createTarget && isGitPackGardenId(createTarget)) {
             // Bind into the Git garden the user was in when they hit + (no Samples draft).
             const mapped = adoptPack(next, { status: "ready" });
@@ -417,6 +515,7 @@ export function MainLayout() {
                 gardenId: createTarget,
                 pack: next,
               });
+              draftOriginRef.current = null;
               setPackGardenId(createTarget);
               if (mapped.rootId) setActivePageId(mapped.rootId);
               setChatTitle(CHAT_TITLE_EDIT);
@@ -428,6 +527,7 @@ export function MainLayout() {
             } catch (adoptErr) {
               // Keep cockpit pack; fall back to Samples session draft + manual Adopt.
               adoptPack(next, { status: "draft" });
+              draftOriginRef.current = "intent";
               setPackGardenId(null);
               if (mapped.rootId) setActivePageId(mapped.rootId);
               setChatTitle(CHAT_TITLE_EDIT);
@@ -439,6 +539,7 @@ export function MainLayout() {
             }
           } else {
             const mapped = adoptPack(next, { status: "draft" });
+            draftOriginRef.current = "intent";
             setPackGardenId(null);
             if (mapped.rootId) setActivePageId(mapped.rootId);
             setChatTitle(CHAT_TITLE_EDIT);
@@ -470,6 +571,7 @@ export function MainLayout() {
             thread: [],
           },
           {
+            actor: actorFor(meRef.current, packGardenIdRef.current),
             onLog: (line) => {
               const live = liveHanumanLog(line);
               if (!live) return;
@@ -477,7 +579,19 @@ export function MainLayout() {
             },
           }
         );
-        const revised = packFromEnvelope(result.envelope);
+        const returned = packFromEnvelope(result.envelope);
+        // Git-bound packs: restore ownership Hanuman strips, own new OSNs,
+        // and drop changes to OSNs owned by others.
+        const reconciled =
+          returned &&
+          isGitPackGardenId(packGardenIdRef.current) &&
+          treeStatusRef.current === "ready"
+            ? reconcileEditTurn(pack, returned, meRef.current)
+            : null;
+        const revised = reconciled ? reconciled.pack : returned;
+        const blockedNote = reconciled
+          ? blockedEditNote(reconciled.blockedIds)
+          : "";
         if (revised) {
           const mapped = adoptPack(revised, {
             status: treeStatus,
@@ -493,9 +607,8 @@ export function MainLayout() {
           }
         }
         setStatusIsError(false);
-        setStatusText(
-          String(result.reply || "").trim() || "System pack updated."
-        );
+        const reply = String(result.reply || "").trim() || "System pack updated.";
+        setStatusText(blockedNote ? `${reply} ${blockedNote}` : reply);
       } catch (e) {
         setStatusIsError(true);
         setStatusText(formatProposeError(e));
@@ -525,6 +638,7 @@ export function MainLayout() {
             owners,
           },
           {
+            actor: actorFor(meRef.current, null),
             onLog: (line) => {
               const live = liveHanumanLog(line);
               if (!live) return;
@@ -540,6 +654,7 @@ export function MainLayout() {
         const next = packFromEnvelope(envelope);
         if (!next) throw new Error("Reverse-engineer returned an empty envelope");
         const mapped = adoptPack(next, { status: "draft" });
+        draftOriginRef.current = "codebase";
         setPackGardenId(null);
         if (mapped.rootId) setActivePageId(mapped.rootId);
         setStatusIsError(false);
@@ -567,12 +682,14 @@ export function MainLayout() {
     setChatTitle(CHAT_TITLE_EDIT);
     try {
       const envelopeForRealize = ensurePackRealizeProfile(pack);
+      const actor = actorFor(meRef.current, packGardenIdRef.current);
       const realized = await realizeUntilDone(
         {
           osng_envelope: envelopeForRealize,
           ...(priorRunId ? { prior_run_id: priorRunId } : {}),
         },
         {
+          actor,
           onLog: (line) => {
             const live = liveHanumanLog(line);
             if (!live) return;
@@ -588,7 +705,8 @@ export function MainLayout() {
       const evidence = await listRunEvidence(
         { root_osn_id: pack.root_osn_id, nodes: pack.nodes },
         runId,
-        extra
+        extra,
+        { actor }
       );
 
       let sudUrl: string | null = null;
@@ -596,7 +714,7 @@ export function MainLayout() {
       let sudMediaKind: "software" | "document" | null = null;
       let sudError: string | null = null;
       try {
-        const sud = await fetchBudText(runId, handoff.plugin_id);
+        const sud = await fetchBudText(runId, handoff.plugin_id, { actor });
         sudUrl = sud.url || null;
         sudText = sud.text ?? null;
         sudMediaKind = sud.media_kind || null;
@@ -727,7 +845,11 @@ export function MainLayout() {
 
   return (
     <div className="flex flex-col h-screen bg-bg-primary">
-      <TopBar chatOpen={chatOpen} onToggleChat={() => setChatOpen((v) => !v)} />
+      <TopBar
+        chatOpen={chatOpen}
+        onToggleChat={() => setChatOpen((v) => !v)}
+        me={me}
+      />
 
       <div className="flex flex-1 min-h-0 gap-0 pb-2.5 pr-2.5">
         <Sidebar
@@ -745,6 +867,7 @@ export function MainLayout() {
           busy={busy}
           volumeMark={volumeMark}
           volumeRootId={pack?.root_osn_id || null}
+          canEditOsn={canEditOsn}
         />
 
         <div className="flex-1 min-w-0" data-tegria-playfield-shell>
@@ -761,6 +884,7 @@ export function MainLayout() {
             onPageFocus={setActivePageId}
             onOutcomeEdit={handleOutcomeEdit}
             onOpenEvidence={openEvidence}
+            canEditOsn={canEditOsn}
           />
         </div>
 
@@ -796,10 +920,22 @@ export function MainLayout() {
                       setBusy(true);
                       setStatusIsError(false);
                       try {
+                        // "+" (intent) drafts: the adopter owns every OSN.
+                        // Reverse-engineer drafts keep their labels (v0.2).
+                        const adopter = meRef.current;
+                        const toAdopt =
+                          draftOriginRef.current === "intent" && adopter
+                            ? stampOwner(pack, adopter)
+                            : pack;
                         const result = await adoptPackIntoGarden({
                           gardenId,
-                          pack,
+                          pack: toAdopt,
                         });
+                        if (toAdopt !== pack) {
+                          adoptPack(toAdopt, { status: "ready" });
+                          packRef.current = toAdopt;
+                        }
+                        draftOriginRef.current = null;
                         setPackGardenId(gardenId);
                         setTreeStatus("ready");
                         setStatusText(
@@ -827,6 +963,7 @@ export function MainLayout() {
         realizing={realizing}
         realizeVolumeRootId={realizeVolumeRootId}
         preferredGardenId={packGardenId}
+        me={me}
         onActiveGardenTabChange={(tabId) => {
           lastGalleryTabRef.current = tabId;
         }}
@@ -845,6 +982,7 @@ export function MainLayout() {
             setStatusIsError(false);
           }
         }}
+        onGardenGraphEdited={applyGardenGraphEditLocally}
         onGardenSynced={(gardenId) => {
           if (packGardenId !== gardenId || !pack) return;
           // Reload open volume from the post-Sync working branch tip.
@@ -873,7 +1011,10 @@ export function MainLayout() {
           samples={modalSamples}
           initialOsnId={evidenceFocusOsnId}
           onFocusSample={focusEvidenceSample}
+          canApproveOsn={canEditOsn}
+          getActor={getActor}
           onApproveChange={(osnId, approved) => {
+            if (!canEditOsn(osnId)) return;
             setSamples((prev) => {
               const cur = prev[osnId];
               if (!cur || cur.revision !== "current") return prev;
