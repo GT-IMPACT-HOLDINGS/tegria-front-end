@@ -20,13 +20,14 @@ import {
   loadPackageRepo,
   type LoadedPackageRepo,
 } from "./githubPackageRepo";
-import { getStoredPat } from "./githubPatAuth";
+import { getStoredIdentity, getStoredPat } from "./githubPatAuth";
 import {
   buildInventoryManifest,
   defaultOsnYamlFileName,
   effectiveManifestVersion,
   MANIFEST_VERSION_INVENTORY,
   mergePackNodeIntoRaw,
+  ownedByOther,
   packageFileUpdatesFromPack,
   serializeManifest,
   serializeOsnYaml,
@@ -111,7 +112,7 @@ async function refreshSnapshot(
 
 async function flushQuietCommit(
   gardenId: string,
-  pack: OsngPack
+  packIn: OsngPack
 ): Promise<void> {
   if (!isGitPackGardenId(gardenId)) return;
   const token = getStoredPat();
@@ -144,7 +145,20 @@ async function flushQuietCommit(
     snap = await refreshSnapshot(token, binding);
   }
 
+  // Links on existing OSNs are owned by the gallery board (committed on edit);
+  // the open pack's copy can be stale, so keep the branch graph.
+  const branchById = snap.byId;
+  const pack: OsngPack = {
+    ...packIn,
+    nodes: (packIn.nodes || []).map((node) => {
+      const raw = branchById.get(String(node.id || "").trim());
+      return raw ? { ...node, graph: raw.graph as typeof node.graph } : node;
+    }),
+  };
+
   const priorVersion = effectiveManifestVersion(snap.manifest);
+  // Ownership backstop: never rewrite OSNs owned by another GitHub account.
+  const actorGithubId = getStoredIdentity()?.id ?? null;
   const { updates, changedIds, manifest: nextManifest } =
     packageFileUpdatesFromPack({
       pack,
@@ -152,6 +166,7 @@ async function flushQuietCommit(
       byId: snap.byId,
       fileNameById: snap.fileNameById,
       priorTextByPath: snap.textByPath,
+      actorGithubId,
     });
   if (!updates.length) return;
 
@@ -178,7 +193,15 @@ async function flushQuietCommit(
   for (const node of pack.nodes || []) {
     const id = String(node.id || "").trim();
     if (!id) continue;
-    const merged = mergePackNodeIntoRaw(nextById.get(id), node);
+    const priorRaw = nextById.get(id);
+    if (
+      actorGithubId != null &&
+      priorRaw &&
+      ownedByOther(priorRaw, actorGithubId)
+    ) {
+      continue;
+    }
+    const merged = mergePackNodeIntoRaw(priorRaw, node);
     nextById.set(id, merged);
     if (!nextNames.has(id)) nextNames.set(id, defaultOsnYamlFileName(id));
   }
@@ -240,7 +263,10 @@ async function flushGardenGraphEdits(gardenId: string): Promise<void> {
   const updates: PackageFileUpdate[] = [];
   const changedIds: string[] = [];
   const nextById = new Map(snap.byId);
+  // Ownership backstop: link edits on OSNs owned by others are not written.
+  const actorGithubId = getStoredIdentity()?.id ?? null;
   for (const [id, raw] of snap.byId) {
+    if (actorGithubId != null && ownedByOther(raw, actorGithubId)) continue;
     const graph = effectiveGraph({ id, graph: raw.graph as NodeGraph | null });
     if (
       sameIds(parentsOf(raw), graph.parent_osn_ids) &&

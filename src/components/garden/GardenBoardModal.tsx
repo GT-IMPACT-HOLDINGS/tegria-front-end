@@ -37,6 +37,8 @@ import {
   type SyncConflictFile,
 } from "../../lib/git/syncLand";
 import { formatStoreError, type StoreGarden } from "../../lib/osngStoreClient";
+import type { GitHubIdentity } from "../../lib/git/githubPatAuth";
+import { canMutateOsn } from "../../lib/ownership";
 import {
   getSessionSelectedOwners,
   ownersFromGarden,
@@ -75,12 +77,16 @@ interface GardenBoardModalProps {
   realizeVolumeRootId?: string | null;
   /** Prefer this garden tab when the gallery opens (open pack’s garden). */
   preferredGardenId?: string | null;
+  /** Current user (GitHub identity) — gates link edits on Git boards. */
+  me?: GitHubIdentity | null;
   /** Fired when the gallery tab changes (Samples / Git / +). */
   onActiveGardenTabChange?: (tabId: string) => void;
   /** Fired after a Git garden is disconnected (clear pack if it owned the cockpit). */
   onGardenDisconnected?: (gardenId: string) => void;
   /** After Sync lands — parent may refresh open pack from the new working branch. */
   onGardenSynced?: (gardenId: string) => void;
+  /** Link edit applied in session (before its commit lands). */
+  onGardenGraphEdited?: (gardenId: string) => void;
 }
 
 const samplesSource = createSamplesGardenSource();
@@ -97,9 +103,11 @@ export function GardenBoardModal({
   realizing = false,
   realizeVolumeRootId = null,
   preferredGardenId = null,
+  me = null,
   onActiveGardenTabChange,
   onGardenDisconnected,
   onGardenSynced,
+  onGardenGraphEdited,
 }: GardenBoardModalProps) {
   const [gitSources, setGitSources] = useState<GardenSource[]>(() =>
     sourcesFromBindings()
@@ -320,6 +328,7 @@ export function GardenBoardModal({
 
   async function handleGraphEdited() {
     if (!activeSource || activeSource.kind !== "git") return;
+    onGardenGraphEdited?.(activeSource.id);
     try {
       await commitGardenGraphEdits(activeSource.id);
       // Reload so the open pack and later board loads see the committed graph.
@@ -658,6 +667,16 @@ export function GardenBoardModal({
                     selectedOwners={selectedSet}
                     gardenId={activeSource?.id || SAMPLES_GARDEN_ID}
                     onGraphEdited={showGitBoard ? handleGraphEdited : undefined}
+                    canEditOsn={
+                      showGitBoard
+                        ? (osnId) =>
+                            canMutateOsn(
+                              mergedGarden?.nodes.find((n) => n.id === osnId),
+                              me,
+                              true
+                            )
+                        : undefined
+                    }
                     onOpen={async (selection) => {
                       setOpening(true);
                       setError(null);

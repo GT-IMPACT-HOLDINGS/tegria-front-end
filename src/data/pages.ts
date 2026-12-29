@@ -1,4 +1,5 @@
 import { buildChildrenIndex, childrenOf } from "../lib/osngGraph";
+import { ownerLoginOf } from "../lib/ownership";
 
 export interface PageSection {
   anchorId?: string;
@@ -19,6 +20,8 @@ export interface PageData {
   subtitle: string;
   breadcrumb: string[];
   owner?: string;
+  /** GitHub login of the owner; set only when the OSN is owned (Git gardens). */
+  ownerLogin?: string;
   sections: PageSection[];
 }
 
@@ -29,6 +32,8 @@ export interface TreeItem {
   status?: "draft" | "ready" | "approved";
   depth: number;
   parentId?: string;
+  /** GitHub login of the owner; set only when the OSN is owned (Git gardens). */
+  ownerLogin?: string;
 }
 
 const OSN_ID_LIKE =
@@ -138,6 +143,8 @@ export function mapOsngEnvelopeToTegria(
         ? raw.owner.trim()
         : undefined;
 
+    const ownerLogin = ownerLoginOf(raw) || undefined;
+
     pages[id] = {
       id,
       title,
@@ -145,6 +152,7 @@ export function mapOsngEnvelopeToTegria(
       subtitle: "",
       breadcrumb: [title, title],
       owner,
+      ownerLogin,
       sections: [
         {
           heading: "Desired outcome",
@@ -188,6 +196,7 @@ export function mapOsngEnvelopeToTegria(
         status: treeStatus,
         depth,
         parentId,
+        ownerLogin: pages[id].ownerLogin,
       });
       const kids = childrenOf(id, childIndex).filter((c) => pages[c]);
       kids.forEach((childId) => visit(childId, depth + 1, id));
@@ -202,6 +211,7 @@ export function mapOsngEnvelopeToTegria(
           type: "folder",
           status: treeStatus,
           depth: 0,
+          ownerLogin: pages[id].ownerLogin,
         });
       }
     }

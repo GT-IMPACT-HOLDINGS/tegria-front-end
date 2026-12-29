@@ -89,7 +89,17 @@ export type ModalChatResult = {
   status: ProposeStatusResult;
 };
 
-type LaborOpts = {
+/** Usage attribution sent as X-GT3-Actor-* headers. Never carries the PAT. */
+export type GtihActor = {
+  github_user_id: number | null;
+  github_login: string;
+  repo_url: string;
+  source?: string;
+};
+
+type ActorOpts = { actor?: GtihActor | null };
+
+type LaborOpts = ActorOpts & {
   onLog?: (line: string) => void;
   onStatus?: (st: unknown) => void;
   onLaborEvent?: (ev: unknown) => void;
@@ -129,12 +139,17 @@ type GtihClient = {
     listRunEvidence: (
       envelope: { root_osn_id?: string; nodes?: unknown[] },
       runId: string,
-      extraIds?: string[]
+      extraIds?: string[],
+      opts?: ActorOpts
     ) => Promise<ListRunEvidenceResult>;
     subgraphIds: (handoff: RealizeHandoff) => string[];
     getBudPreviewUrl: (runId: string, relPath?: string) => string;
     getBudArtifactUrl: (runId: string, entry?: string) => string;
-    fetchBudText: (runId: string, pluginId?: string) => Promise<SudArtifact>;
+    fetchBudText: (
+      runId: string,
+      pluginId?: string,
+      opts?: ActorOpts
+    ) => Promise<SudArtifact>;
     modalChatUntilDone: (
       args: {
         contract: "edit_osng" | "lineage_readonly";
@@ -312,10 +327,11 @@ export async function realizeUntilDone(
 export async function listRunEvidence(
   envelope: { root_osn_id?: string; nodes?: unknown[] },
   runId: string,
-  extraIds?: string[]
+  extraIds?: string[],
+  opts?: ActorOpts
 ): Promise<ListRunEvidenceResult> {
   const gtih = await loadGtihSdk();
-  return await gtih.hanuman.listRunEvidence(envelope, runId, extraIds);
+  return await gtih.hanuman.listRunEvidence(envelope, runId, extraIds, opts);
 }
 
 export async function subgraphIds(handoff: RealizeHandoff): Promise<string[]> {
@@ -325,10 +341,11 @@ export async function subgraphIds(handoff: RealizeHandoff): Promise<string[]> {
 
 export async function fetchBudText(
   runId: string,
-  pluginId?: string
+  pluginId?: string,
+  opts?: ActorOpts
 ): Promise<SudArtifact> {
   const gtih = await loadGtihSdk();
-  return await gtih.hanuman.fetchBudText(runId, pluginId);
+  return await gtih.hanuman.fetchBudText(runId, pluginId, opts);
 }
 
 export async function getBudPreviewUrl(

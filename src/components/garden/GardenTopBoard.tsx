@@ -66,6 +66,11 @@ interface GardenTopBoardProps {
   selectedOwners?: Set<string>;
   /** Fired after a link attach/detach succeeds in the board. */
   onGraphEdited?: () => void;
+  /**
+   * Ownership gate for link edits (Git tabs only, i.e. when `onGraphEdited`
+   * is set). Checked on the descendant OSN, whose YAML stores the link.
+   */
+  canEditOsn?: (osnId: string) => boolean;
 }
 
 /** Volume roots that contain ≥1 OSN in the cited-spec cone of `seedRootId`. */
@@ -320,8 +325,15 @@ export function GardenTopBoard({
   realizeVolumeRootId = null,
   selectedOwners,
   onGraphEdited,
+  canEditOsn,
 }: GardenTopBoardProps) {
   const highlightOwners = selectedOwners ?? EMPTY_OWNER_SET;
+  /** Ownership applies to Git link edits only; Samples edits stay session-only. */
+  const linkEditAllowed = useCallback(
+    (osnId: string) =>
+      !onGraphEdited || !canEditOsn ? true : canEditOsn(osnId),
+    [canEditOsn, onGraphEdited]
+  );
   const containerRef = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ width: 800, height: 560 });
   /** 0→1→0 envelope — haircross + pulsing realize cone. */
@@ -646,6 +658,10 @@ export function GardenTopBoard({
   const completeLinkPick = useCallback(
     (targetId: string) => {
       if (!linkMode) return false;
+      if (!linkEditAllowed(linkMode.fromId)) {
+        setLinkError("This OSN is owned by someone else. Links are read-only.");
+        return true;
+      }
       if (targetId === linkMode.fromId) return true; // ignore self; stay in mode
       let result;
       if (linkMode.kind === "attach_native") {
@@ -669,7 +685,7 @@ export function GardenTopBoard({
       onGraphEdited?.();
       return true;
     },
-    [clearLinkMode, garden, linkMode, onGraphEdited]
+    [clearLinkMode, garden, linkEditAllowed, linkMode, onGraphEdited]
   );
 
   const openIfNotPanning = useCallback(
@@ -690,6 +706,10 @@ export function GardenTopBoard({
       const osnId = contextMenu.osnId;
       setContextMenu(null);
       setLinkError(null);
+      if (!linkEditAllowed(osnId)) {
+        setLinkError("This OSN is owned by someone else. Links are read-only.");
+        return;
+      }
       if (action === "detach_native") {
         const result = detachNativeParent(osnId, garden);
         if (result.ok) onGraphEdited?.();
@@ -709,7 +729,7 @@ export function GardenTopBoard({
       const hit = nodeIndex.get(osnId);
       if (hit) setCursorBoard({ ...hit.point });
     },
-    [contextMenu, garden, nodeIndex, onGraphEdited]
+    [contextMenu, garden, linkEditAllowed, nodeIndex, onGraphEdited]
   );
 
   useEffect(() => {
@@ -1263,6 +1283,7 @@ export function GardenTopBoard({
                 hasStandardAncestors={
                   standardAncestorsOf(contextMenu.osnId, garden).length > 0
                 }
+                readOnly={!linkEditAllowed(contextMenu.osnId)}
                 onAction={handleContextAction}
                 onClose={() => setContextMenu(null)}
               />

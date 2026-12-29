@@ -41,6 +41,8 @@ export type StoreGardenNode = {
   title: string;
   package_id: string;
   owner?: string;
+  /** GitHub account id of the owner. Present only when the OSN is owned. */
+  owner_github_id?: number;
   graph: {
     parent_osn_ids: string[];
     /** Runtime-derived children for board/tree walks — not authoritative YAML. */

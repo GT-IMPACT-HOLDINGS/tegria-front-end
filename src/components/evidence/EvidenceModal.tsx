@@ -10,6 +10,7 @@ import {
   formatProposeError,
   modalChatUntilDone,
   resolveGtihAbsoluteUrl,
+  type GtihActor,
 } from "../../lib/gtihClient";
 import {
   appendProgressLine,
@@ -39,8 +40,12 @@ interface EvidenceModalProps {
   initialOsnId: string;
   onFocusSample: (osnId: string) => void;
   onApproveChange: (osnId: string, approved: boolean) => void;
+  /** Ownership gate: false disables the approval checkbox for that OSN. */
+  canApproveOsn?: (osnId: string) => boolean;
   /** Jump to an OSN in the cockpit (e.g. to edit its output_spec). */
   onOpenOsn?: OpenOsnFromChat;
+  /** Usage attribution for the lineage chat (GT3 X-GT3-Actor-* headers). */
+  getActor?: () => GtihActor | null;
 }
 
 function looksLikeImage(url: string | null, mediaType: string | null): boolean {
@@ -65,7 +70,9 @@ export function EvidenceModal({
   initialOsnId,
   onFocusSample,
   onApproveChange,
+  canApproveOsn,
   onOpenOsn,
+  getActor,
 }: EvidenceModalProps) {
   const [index, setIndex] = useState(0);
   const [mode, setMode] = useState<PlayfieldMode>("evidence");
@@ -159,6 +166,8 @@ export function EvidenceModal({
   }, [sample, mode, artifactUrl]);
 
   const owner = sample ? ownerOf(pack, sample.osnId) : "Owner";
+  const approveAllowed =
+    !!sample && (canApproveOsn ? canApproveOsn(sample.osnId) : true);
   const showEvidenceChrome = mode === "evidence";
 
   const canPrev = index > 0;
@@ -202,6 +211,7 @@ export function EvidenceModal({
           thread: priorThread,
         },
         {
+          actor: getActor ? getActor() : null,
           onLog: (line) => {
             const live = liveHanumanLog(line);
             if (!live) return;
@@ -220,7 +230,7 @@ export function EvidenceModal({
     } finally {
       setChatBusy(false);
     }
-  }, [chatBusy, chatInput, pack, sample, samples, textBody, thread]);
+  }, [chatBusy, chatInput, getActor, pack, sample, samples, textBody, thread]);
 
   const openLinkedOsn = useCallback<OpenOsnFromChat>(
     (osnId, quoteSourceMarkdown) => {
@@ -354,17 +364,21 @@ export function EvidenceModal({
                   {owner}
                 </span>
                 <label
-                  className="flex items-center cursor-pointer select-none"
-                  title="Approve"
+                  className={`flex items-center select-none ${
+                    approveAllowed ? "cursor-pointer" : "cursor-not-allowed opacity-50"
+                  }`}
+                  title={approveAllowed ? "Approve" : "Only the owner can approve"}
                 >
                   <input
                     type="checkbox"
                     checked={!!sample?.approved}
-                    disabled={!sample}
+                    disabled={!approveAllowed}
                     aria-label="Approve"
-                    title="Approve"
+                    title={approveAllowed ? "Approve" : "Only the owner can approve"}
                     onChange={(e) => {
-                      if (sample) onApproveChange(sample.osnId, e.target.checked);
+                      if (sample && approveAllowed) {
+                        onApproveChange(sample.osnId, e.target.checked);
+                      }
                     }}
                   />
                 </label>
