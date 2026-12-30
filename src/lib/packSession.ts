@@ -99,7 +99,7 @@ export type SessionSample = {
   sudError: string | null;
 };
 
-export type DoeMark = "none" | "pending" | "approved";
+export type DoeMark = "none" | "pending" | "approved" | "rejected";
 
 export function packNodeIds(pack: OsngPack | null): string[] {
   if (!pack) return [];
@@ -348,4 +348,118 @@ export function replaceRunSamples(
   const next = { ...prev };
   for (const [id, sample] of Object.entries(incoming)) next[id] = sample;
   return next;
+}
+
+export function teamSampleKey(osnId: string, evidenceId: string): string {
+  return `${osnId}::${evidenceId}`;
+}
+
+/**
+ * Team review: one sample per required evidence. Private samplesFromRun stays
+ * one-per-OSN. If any required evidence has no fetchable artifact URL, ready
+ * is false and first attestation must write nothing.
+ */
+export function samplesFromTeamRun(args: {
+  runId: string;
+  cohortOsnIds: string[];
+  targets: EvidenceTarget[];
+  pack: OsngPack;
+  requiredEvidence: Array<{ osnId: string; evidenceId: string }>;
+  sudUrl: string | null;
+  sudText: string | null;
+  sudMediaKind: "software" | "document" | null;
+  sudError: string | null;
+}): { samples: Record<string, SessionSample>; ready: boolean } {
+  const byKey = new Map<string, EvidenceTarget>();
+  for (const target of args.targets) {
+    const osnId = String(target.osn_id || "").trim();
+    const evidenceId = String(target.evidence_id || "").trim();
+    if (!osnId || !evidenceId) continue;
+    byKey.set(teamSampleKey(osnId, evidenceId), target);
+  }
+  const samples: Record<string, SessionSample> = {};
+  let ready = true;
+  for (const row of args.requiredEvidence) {
+    const osnId = String(row.osnId || "").trim();
+    const evidenceId = String(row.evidenceId || "").trim();
+    if (!osnId || !evidenceId) {
+      ready = false;
+      continue;
+    }
+    const chosen = byKey.get(teamSampleKey(osnId, evidenceId));
+    const artifactUrl = resolveGtihAbsoluteUrl(
+      chosen?.artifact?.url ? String(chosen.artifact.url) : null
+    );
+    if (!artifactUrl) ready = false;
+    const node = nodeById(args.pack, osnId);
+    const evidences = Array.isArray(node?.success_evidences)
+      ? node.success_evidences
+      : [];
+    const spec = evidences.find(
+      (item) =>
+        String((item as { evidence_id?: unknown })?.evidence_id || "") ===
+        evidenceId
+    ) as { kind?: string } | undefined;
+    samples[teamSampleKey(osnId, evidenceId)] = {
+      osnId,
+      runId: args.runId,
+      cohortOsnIds: args.cohortOsnIds,
+      approved: false,
+      revision: "current",
+      evidenceId,
+      kind: String(chosen?.kind || spec?.kind || ""),
+      artifactUrl,
+      mediaType: chosen?.artifact?.media_type
+        ? String(chosen.artifact.media_type)
+        : null,
+      notes: chosen?.notes ? String(chosen.notes) : null,
+      sudUrl: args.sudUrl,
+      sudText: args.sudText,
+      sudMediaKind: args.sudMediaKind,
+      sudError: args.sudError,
+    };
+  }
+  return { samples, ready };
+}
+
+/** Volume OSN order, then each required evidence of that OSN. */
+export function teamSamplesInOrder(
+  memberIds: string[],
+  requiredEvidence: Array<{ osnId: string; evidenceId: string }>,
+  samples: Record<string, SessionSample>
+): SessionSample[] {
+  const byOsn = new Map<string, Array<{ osnId: string; evidenceId: string }>>();
+  for (const row of requiredEvidence) {
+    const osnId = String(row.osnId || "").trim();
+    if (!osnId) continue;
+    const list = byOsn.get(osnId) || [];
+    list.push(row);
+    byOsn.set(osnId, list);
+  }
+  const order = memberIds.length ? memberIds : [...byOsn.keys()];
+  const seen = new Set<string>();
+  const out: SessionSample[] = [];
+  const pushOsn = (osnId: string) => {
+    if (seen.has(osnId)) return;
+    seen.add(osnId);
+    for (const row of byOsn.get(osnId) || []) {
+      const sample = samples[teamSampleKey(row.osnId, row.evidenceId)];
+      if (sample && sample.revision === "current") out.push(sample);
+    }
+  };
+  for (const osnId of order) pushOsn(osnId);
+  for (const osnId of byOsn.keys()) pushOsn(osnId);
+  return out;
+}
+
+/** DocumentView still keys samples by osnId; keep one representative per OSN. */
+export function representativeSamplesByOsn(
+  samples: Record<string, SessionSample>
+): Record<string, SessionSample> {
+  const out: Record<string, SessionSample> = {};
+  for (const sample of Object.values(samples)) {
+    if (!sample.osnId || out[sample.osnId]) continue;
+    out[sample.osnId] = sample;
+  }
+  return out;
 }

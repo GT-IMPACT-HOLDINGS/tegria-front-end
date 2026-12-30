@@ -40,6 +40,7 @@ import {
 import { adoptPackIntoGarden } from "../../lib/git/adoptPack";
 import {
   getStoredIdentity,
+  getStoredPat,
   onIdentityChange,
   refreshIdentity,
   type GitHubIdentity,
@@ -48,6 +49,7 @@ import { listGardenBindings } from "../../lib/git/gardenBindings";
 import { createGitHubPackageGardenSource } from "../../lib/git/gitHubGardenSource";
 import {
   formatGitError,
+  getBranchHead,
   volumeFromLoaded,
 } from "../../lib/git/githubPackageRepo";
 import {
@@ -55,6 +57,38 @@ import {
   getPackageSnapshot,
   requestQuietCommit as enqueueQuietCommit,
 } from "../../lib/git/quietCommitScheduler";
+import {
+  beginEditSession,
+  clearFailedTeamBuild,
+  cockpitPackIsRealized,
+  currentUserOwesAttestation,
+  editSessionId,
+  endEditSession,
+  evidenceKey,
+  getTeamReviewView,
+  landedVerdicts,
+  loadClosedBuildSamples,
+  loadClosedHistory,
+  loadRealizedVolumePack,
+  markTeamSamplesReady,
+  publishAttestation,
+  publishTeamReviewReady,
+  recoverExpiredEditSession,
+  refreshTeamReviewNow,
+  setUnpublishedVerdict,
+  startTeamReview,
+  startTeamReviewPolling,
+  subscribeTeamReview,
+  teamSamplesReady,
+  unpublishedVerdicts,
+  workingBranchMatchesRealized,
+} from "../../lib/git/teamReviewRuntime";
+import {
+  CATCH_UP_SYNC_MESSAGE,
+  EDIT_EXPIRED_MESSAGE,
+  EDITION_BLOCK_MESSAGE,
+} from "../../lib/git/teamReviewRepo";
+import { assertEditLeaseAlive } from "../../lib/git/teamReviewRuntime";
 import { graphForWrite0_4 } from "../../lib/osngGraph";
 import { getGarden, getVolume } from "../../lib/osngStoreClient";
 import {
@@ -84,7 +118,10 @@ import {
   nodeById,
   packNodeIds,
   replaceRunSamples,
+  representativeSamplesByOsn,
   samplesFromRun,
+  samplesFromTeamRun,
+  teamSamplesInOrder,
   volumePresentation,
   withOutcomeText,
   type OsngPack,
@@ -152,8 +189,35 @@ export function MainLayout() {
   );
   const [statusText, setStatusText] = useState<string | null>(null);
   const [statusIsError, setStatusIsError] = useState(false);
+  const [teamProgressText, setTeamProgressText] = useState<string | null>(null);
+  const [teamProgressIsError, setTeamProgressIsError] = useState(false);
   const [chatTitle, setChatTitle] = useState("");
   const [samples, setSamples] = useState<Record<string, SessionSample>>({});
+  const [teamSamples, setTeamSamples] = useState<Record<string, SessionSample>>(
+    {}
+  );
+  const [teamRealizing, setTeamRealizing] = useState(false);
+  const [teamRealizeGardenId, setTeamRealizeGardenId] = useState<string | null>(
+    null
+  );
+  const [teamRealizeVolumeRootId, setTeamRealizeVolumeRootId] = useState<
+    string | null
+  >(null);
+  const [reviewEpoch, setReviewEpoch] = useState(0);
+  const [packIsRealized, setPackIsRealized] = useState(false);
+  const [packLoadedCommit, setPackLoadedCommit] = useState<string | null>(null);
+  const packLoadedCommitRef = useRef<string | null>(null);
+  packLoadedCommitRef.current = packLoadedCommit;
+  const [evidenceBuildId, setEvidenceBuildId] = useState("private");
+  const [historySamples, setHistorySamples] = useState<SessionSample[]>([]);
+  const [historyRows, setHistoryRows] = useState<
+    Array<{
+      id: string;
+      result: "happy" | "half-happy";
+      artifactLinks: string[];
+      evidenceLinks: string[];
+    }>
+  >([]);
   const [priorRunId, setPriorRunId] = useState<string | null>(null);
   const [evidenceOpen, setEvidenceOpen] = useState(false);
   const [evidenceFocusOsnId, setEvidenceFocusOsnId] = useState<string | null>(
@@ -173,6 +237,11 @@ export function MainLayout() {
     const unsubscribe = onIdentityChange(() => setMe(getStoredIdentity()));
     void refreshIdentity().then((id) => setMe(id));
     return unsubscribe;
+  }, []);
+
+  useEffect(() => {
+    startTeamReviewPolling();
+    return subscribeTeamReview(() => setReviewEpoch((n) => n + 1));
   }, []);
 
   const adoptPack = useCallback(
@@ -222,6 +291,32 @@ export function MainLayout() {
     [pages, treeStatus]
   );
 
+  useEffect(() => {
+    const onExpired = (event: Event) => {
+      const detail = (event as CustomEvent<{ gardenId: string; message: string }>)
+        .detail;
+      if (!detail) return;
+      void (async () => {
+        const json = await recoverExpiredEditSession(detail.gardenId);
+        if (json && packGardenIdRef.current === detail.gardenId) {
+          try {
+            const restored = JSON.parse(json) as OsngPack;
+            adoptPack(restored, { status: "ready" });
+            packRef.current = restored;
+          } catch {
+            /* keep current pack if restore JSON is unreadable */
+          }
+        }
+        setChatOpen(true);
+        setStatusIsError(true);
+        setStatusText(detail.message || EDIT_EXPIRED_MESSAGE);
+      })();
+    };
+    window.addEventListener("tegria-edit-lease-expired", onExpired);
+    return () =>
+      window.removeEventListener("tegria-edit-lease-expired", onExpired);
+  }, [adoptPack]);
+
   /** Quiet-commit on session end only (blur / page change / edit turn / Sync). */
   const flushQuietCommitNow = useCallback((nextPack?: OsngPack | null) => {
     const gardenId = packGardenIdRef.current;
@@ -236,14 +331,46 @@ export function MainLayout() {
    * Intentional OSN/page navigation (sidebar, chat link, anchors) — not scroll spy.
    * Ends the prior viewing/editing session and flushes any in-memory Git pack edits.
    */
+  const finishEditSession = useCallback(async () => {
+    const gardenId = packGardenIdRef.current;
+    if (!isGitPackGardenId(gardenId) || !gardenId) return;
+    try {
+      await flushPendingQuietCommit();
+    } catch {
+      return;
+    }
+    if (!editSessionId(gardenId)) return;
+    if (await assertEditLeaseAlive(gardenId)) {
+      await endEditSession(gardenId);
+    }
+  }, []);
+
+  const handleBeginEdit = useCallback(async () => {
+    const gardenId = packGardenIdRef.current;
+    if (!isGitPackGardenId(gardenId) || !gardenId) return true;
+    if (treeStatusRef.current !== "ready") return true;
+    const result = await beginEditSession(
+      gardenId,
+      packRef.current ? JSON.stringify(packRef.current) : null
+    );
+    if (!result.ok) {
+      setChatOpen(true);
+      setStatusIsError(true);
+      setStatusText(result.message);
+      return false;
+    }
+    return true;
+  }, []);
+
   const selectPage = useCallback(
     (pageId: string) => {
       if (pageId && pageId !== activePageId) {
         flushQuietCommitNow();
+        void finishEditSession();
       }
       setActivePageId(pageId);
     },
-    [activePageId, flushQuietCommitNow]
+    [activePageId, finishEditSession, flushQuietCommitNow]
   );
 
   const handleAnchorClick = useCallback(
@@ -264,6 +391,16 @@ export function MainLayout() {
     else if (tab === SAMPLES_GARDEN_ID) createTarget = SAMPLES_GARDEN_ID;
     else if (isGitPackGardenId(priorPackGarden)) createTarget = priorPackGarden;
     else if (priorPackGarden === SAMPLES_GARDEN_ID) createTarget = SAMPLES_GARDEN_ID;
+    if (
+      createTarget &&
+      isGitPackGardenId(createTarget) &&
+      currentUserOwesAttestation(createTarget)
+    ) {
+      setChatOpen(true);
+      setStatusIsError(true);
+      setStatusText(EDITION_BLOCK_MESSAGE);
+      return;
+    }
     pendingCreateGardenIdRef.current = createTarget;
     flushQuietCommitNow();
     setChatTitle(CHAT_TITLE_NEW_VOLUME);
@@ -276,6 +413,7 @@ export function MainLayout() {
     setPack(null);
     packRef.current = null;
     setPackGardenId(null);
+    setPackLoadedCommit(null);
     setTreeStatus("draft");
     draftOriginRef.current = null;
     setPriorRunId(null);
@@ -326,11 +464,28 @@ export function MainLayout() {
       const focusId =
         selection.focusOsnId || selection.volumeRootId || "";
       const mem = packRef.current;
+      let openReview = isGitPackGardenId(gardenId)
+        ? getTeamReviewView(gardenId).coordination.open
+        : null;
+      if (isGitPackGardenId(gardenId)) {
+        await refreshTeamReviewNow(gardenId);
+        openReview = getTeamReviewView(gardenId).coordination.open;
+        if (openReview && currentUserOwesAttestation(gardenId)) {
+          const matched = await workingBranchMatchesRealized(gardenId);
+          if (!matched) {
+            throw new Error(CATCH_UP_SYNC_MESSAGE);
+          }
+        }
+      }
+      const openingRealizedVolume = Boolean(
+        openReview && selection.volumeRootId === openReview.volumeRoot
+      );
       if (
         isGitPackGardenId(gardenId) &&
         gardenId === packGardenIdRef.current &&
         mem &&
-        (mem.nodes || []).some((n) => String(n.id || "") === focusId)
+        (mem.nodes || []).some((n) => String(n.id || "") === focusId) &&
+        !openingRealizedVolume
       ) {
         setActivePageId(focusId);
         setLibraryOpen(false);
@@ -341,6 +496,7 @@ export function MainLayout() {
       }
 
       let next: OsngPack | null = null;
+      let loadedCommit: string | null = null;
 
       if (gardenId === SAMPLES_GARDEN_ID) {
         // Store garden + session drafts; session graph may attach across both.
@@ -369,9 +525,29 @@ export function MainLayout() {
           );
         }
         try {
-          const source = createGitHubPackageGardenSource(binding);
-          const envelope = await source.loadVolume(selection.volumeRootId);
-          next = packFromEnvelope(envelope);
+          if (
+            openReview &&
+            selection.volumeRootId === openReview.volumeRoot &&
+            openReview.realizedCommit
+          ) {
+            const json = await loadRealizedVolumePack(
+              gardenId,
+              openReview.volumeRoot
+            );
+            next = json ? packFromEnvelope(JSON.parse(json)) : null;
+            loadedCommit = openReview.realizedCommit;
+          } else {
+            const source = createGitHubPackageGardenSource(binding);
+            const envelope = await source.loadVolume(selection.volumeRootId);
+            next = packFromEnvelope(envelope);
+            const tipRef = binding.workingBranch || binding.defaultBranch || "main";
+            loadedCommit = await getBranchHead(
+              getStoredPat() || "",
+              binding.owner,
+              binding.repo,
+              tipRef
+            );
+          }
         } catch (e) {
           throw new Error(formatGitError(e));
         }
@@ -380,6 +556,7 @@ export function MainLayout() {
       if (!next) throw new Error("Volume envelope was empty");
       const mapped = adoptPack(next, { status: "ready" });
       setPackGardenId(gardenId);
+      setPackLoadedCommit(loadedCommit);
       const focus =
         selection.focusOsnId && mapped.pages[selection.focusOsnId]
           ? selection.focusOsnId
@@ -462,10 +639,11 @@ export function MainLayout() {
         packRef.current = next;
         // Session end: contentEditable already deferred pack update until blur.
         flushQuietCommitNow(next);
+        void finishEditSession();
         return next;
       });
     },
-    [canEditOsn, flushQuietCommitNow, treeStatus]
+    [canEditOsn, finishEditSession, flushQuietCommitNow, treeStatus]
   );
 
   const handleProposeOrEdit = useCallback(
@@ -508,6 +686,12 @@ export function MainLayout() {
               ? stampOwner(proposed, creator)
               : proposed;
           if (createTarget && isGitPackGardenId(createTarget)) {
+            const began = await beginEditSession(createTarget);
+            if (!began.ok) {
+              setStatusIsError(true);
+              setStatusText(began.message);
+              return;
+            }
             // Bind into the Git garden the user was in when they hit + (no Samples draft).
             const mapped = adoptPack(next, { status: "ready" });
             try {
@@ -524,7 +708,9 @@ export function MainLayout() {
                 `Proposed into garden on ${result.workingBranch}. Quiet commits and Sync are enabled.`
               );
               setPriorRunId(null);
+              await endEditSession(createTarget);
             } catch (adoptErr) {
+              await endEditSession(createTarget);
               // Keep cockpit pack; fall back to Samples session draft + manual Adopt.
               adoptPack(next, { status: "draft" });
               draftOriginRef.current = "intent";
@@ -557,6 +743,13 @@ export function MainLayout() {
       }
 
       setStatusText(null);
+      if (isGitPackGardenId(packGardenIdRef.current)) {
+        const allowed = await handleBeginEdit();
+        if (!allowed) {
+          setBusy(false);
+          return;
+        }
+      }
       try {
         const result = await modalChatUntilDone(
           {
@@ -600,6 +793,7 @@ export function MainLayout() {
           packRef.current = revised;
           // Propose/Edit turn complete — session end for chat-driven pack changes.
           flushQuietCommitNow(revised);
+          void finishEditSession();
           if (activePageId && mapped.pages[activePageId]) {
             /* keep focus */
           } else if (mapped.rootId) {
@@ -616,7 +810,7 @@ export function MainLayout() {
         setBusy(false);
       }
     },
-    [activePageId, adoptPack, flushQuietCommitNow, pack, treeStatus]
+    [activePageId, adoptPack, finishEditSession, flushQuietCommitNow, handleBeginEdit, pack, treeStatus]
   );
 
   const handleReverseEngineer = useCallback(
@@ -783,6 +977,232 @@ export function MainLayout() {
     }
   }, [busy, pack, priorRunId, realizing]);
 
+  const collectSamplesForPack = useCallback(
+    async (
+      targetPack: OsngPack,
+      runId: string,
+      handoffPlugin?: string,
+      extraIds: string[] = []
+    ) => {
+      const actor = actorFor(meRef.current, packGardenIdRef.current);
+      const extra = extraIds;
+      const evidence = await listRunEvidence(
+        { root_osn_id: targetPack.root_osn_id, nodes: targetPack.nodes },
+        runId,
+        extra,
+        { actor }
+      );
+      let sudUrl: string | null = null;
+      let sudText: string | null = null;
+      let sudMediaKind: "software" | "document" | null = null;
+      let sudError: string | null = null;
+      try {
+        const sud = await fetchBudText(runId, handoffPlugin, { actor });
+        sudUrl = sud.url || null;
+        sudText = sud.text ?? null;
+        sudMediaKind = sud.media_kind || null;
+        sudError = sud.error || null;
+      } catch (e) {
+        sudError = e instanceof Error ? e.message : String(e);
+      }
+      const cohort = Array.from(
+        new Set([
+          ...packNodeIds(targetPack),
+          ...extra.map(String),
+          ...(evidence.osn_ids || []).map(String),
+        ])
+      ).filter(Boolean);
+      return samplesFromRun({
+        runId,
+        cohortOsnIds: cohort,
+        targets: evidence.targets || [],
+        pack: targetPack,
+        sudUrl,
+        sudText,
+        sudMediaKind,
+        sudError,
+      });
+    },
+    []
+  );
+
+  const collectTeamSamplesForPack = useCallback(
+    async (
+      gardenId: string,
+      runId: string,
+      requiredEvidence: Array<{ osnId: string; evidenceId: string }>,
+      volumeRoot: string,
+      handoffPlugin?: string
+    ) => {
+      const json = await loadRealizedVolumePack(gardenId, volumeRoot);
+      const realizedPack = json ? packFromEnvelope(JSON.parse(json)) : null;
+      if (!realizedPack) {
+        throw new Error("Could not load the realized volume.");
+      }
+      const actor = actorFor(meRef.current, gardenId);
+      const evidence = await listRunEvidence(
+        { root_osn_id: realizedPack.root_osn_id, nodes: realizedPack.nodes },
+        runId,
+        [],
+        { actor }
+      );
+      let sudUrl: string | null = null;
+      let sudText: string | null = null;
+      let sudMediaKind: "software" | "document" | null = null;
+      let sudError: string | null = null;
+      try {
+        const sud = await fetchBudText(runId, handoffPlugin, { actor });
+        sudUrl = sud.url || null;
+        sudText = sud.text ?? null;
+        sudMediaKind = sud.media_kind || null;
+        sudError = sud.error || null;
+      } catch (e) {
+        sudError = e instanceof Error ? e.message : String(e);
+      }
+      const cohort = packNodeIds(realizedPack);
+      return samplesFromTeamRun({
+        runId,
+        cohortOsnIds: cohort,
+        targets: evidence.targets || [],
+        pack: realizedPack,
+        requiredEvidence,
+        sudUrl,
+        sudText,
+        sudMediaKind,
+        sudError,
+      });
+    },
+    []
+  );
+
+  const handleTeamRealize = useCallback(
+    async (gardenId: string, volumeRootId: string) => {
+      setTeamRealizing(true);
+      setTeamRealizeGardenId(gardenId);
+      setTeamRealizeVolumeRootId(volumeRootId);
+      setChatOpen(true);
+      setTeamProgressIsError(false);
+      setTeamProgressText("Team Realize accepted. Building this volume.");
+      try {
+        const started = await startTeamReview({
+          gardenId,
+          volumeRoot: volumeRootId,
+          onProgress: (message) =>
+            setTeamProgressText((prev) => appendProgressLine(prev, message)),
+        });
+        if (!started.ok) throw new Error(started.message);
+        const teamPack = packFromEnvelope(JSON.parse(started.packJson));
+        if (!teamPack) {
+          await clearFailedTeamBuild(gardenId, started.open.id);
+          throw new Error("Could not load the realized volume.");
+        }
+        const mapped = adoptPack(teamPack, { status: "ready" });
+        setPackGardenId(gardenId);
+        setPackLoadedCommit(started.open.realizedCommit);
+        setActivePageId(mapped.rootId || volumeRootId);
+        setLibraryOpen(false);
+        setChatTitle(CHAT_TITLE_EDIT);
+        setTeamProgressText("Team realization is building.");
+        try {
+          const actor = actorFor(meRef.current, gardenId);
+          const realized = await realizeUntilDone(
+            { osng_envelope: ensurePackRealizeProfile(teamPack) },
+            {
+              actor,
+              onLog: (line) => {
+                const live = liveHanumanLog(line);
+                if (!live) return;
+                setTeamProgressText((prev) => appendProgressLine(prev, live));
+              },
+            }
+          );
+          const handoff = realized.handoff || {};
+          const runId = String(handoff.run_id || "").trim();
+          if (!runId) throw new Error("Realize completed without a run_id");
+          const collected = await collectTeamSamplesForPack(
+            gardenId,
+            runId,
+            started.open.requiredEvidence,
+            volumeRootId,
+            handoff.plugin_id
+          );
+          setTeamSamples(collected.samples);
+          markTeamSamplesReady(gardenId, collected.ready);
+          if (!collected.ready) {
+            throw new Error("Team evidences are not ready yet.");
+          }
+          await publishTeamReviewReady({
+            gardenId,
+            reviewId: started.open.id,
+            runId,
+          });
+          setTeamProgressIsError(false);
+          setTeamProgressText("Team realization completed.");
+        } catch (e) {
+          await clearFailedTeamBuild(gardenId, started.open.id);
+          setTeamProgressIsError(true);
+          setTeamProgressText(formatRealizeError(e));
+          throw e;
+        }
+      } catch (e) {
+        setTeamProgressIsError(true);
+        setTeamProgressText(
+          e instanceof Error ? e.message : formatRealizeError(e)
+        );
+        throw e;
+      } finally {
+        setTeamRealizing(false);
+        setTeamRealizeGardenId(null);
+        setTeamRealizeVolumeRootId(null);
+      }
+    },
+    [adoptPack, collectTeamSamplesForPack]
+  );
+
+  useEffect(() => {
+    const gardenId = packGardenId;
+    if (!isGitPackGardenId(gardenId) || !gardenId || !pack) return;
+    const open = getTeamReviewView(gardenId).coordination.open;
+    if (!open || open.status !== "review" || !open.runId) return;
+    if (teamSamplesReady(gardenId) && Object.keys(teamSamples).length) return;
+    void (async () => {
+      try {
+        const collected = await collectTeamSamplesForPack(
+          gardenId,
+          open.runId as string,
+          open.requiredEvidence,
+          open.volumeRoot
+        );
+        setTeamSamples(collected.samples);
+        markTeamSamplesReady(gardenId, collected.ready);
+      } catch {
+        /* live GT3 read can retry on the next poll */
+      }
+    })();
+  }, [collectTeamSamplesForPack, pack, packGardenId, reviewEpoch, teamSamples]);
+
+  useEffect(() => {
+    const gardenId = packGardenId;
+    if (!isGitPackGardenId(gardenId) || !gardenId || !pack) {
+      setPackIsRealized(false);
+      return;
+    }
+    void cockpitPackIsRealized({
+      gardenId,
+      packRoot: pack.root_osn_id,
+      packLoadedCommit,
+    }).then(setPackIsRealized);
+  }, [packGardenId, pack, packLoadedCommit, reviewEpoch]);
+
+  useEffect(() => {
+    const gardenId = packGardenId;
+    if (!isGitPackGardenId(gardenId) || !gardenId || !pack) return;
+    const open = getTeamReviewView(gardenId).coordination.open;
+    if (open?.status === "building" && pack.root_osn_id === open.volumeRoot) {
+      setChatOpen(true);
+    }
+  }, [pack, packGardenId, reviewEpoch]);
+
   const volumeMembers = useMemo(() => nativeMemberIds(pack), [pack]);
   const volumeMark = useMemo(
     () => volumePresentation(volumeMembers, samples),
@@ -792,6 +1212,92 @@ export function MainLayout() {
     () => currentSamplesInOrder(volumeMembers, samples),
     [volumeMembers, samples]
   );
+  const openTeamReview =
+    packGardenId && isGitPackGardenId(packGardenId)
+      ? getTeamReviewView(packGardenId).coordination.open
+      : null;
+  const teamModalSamples = useMemo(
+    () =>
+      teamSamplesInOrder(
+        volumeMembers,
+        openTeamReview?.requiredEvidence || [],
+        teamSamples
+      ),
+    [volumeMembers, openTeamReview, teamSamples]
+  );
+  const viewingTeam =
+    evidenceBuildId === "team" && !!openTeamReview;
+  const viewingHistory = evidenceBuildId.startsWith("history:");
+  const evidenceModalSamples = viewingHistory
+    ? historySamples
+    : viewingTeam
+      ? teamModalSamples
+      : modalSamples;
+  void reviewEpoch;
+
+  const teamMarkForOsn = useCallback(
+    (osnId: string) => {
+      if (!packGardenId || !isGitPackGardenId(packGardenId) || !openTeamReview) {
+        return null;
+      }
+      const landed = landedVerdicts(packGardenId).filter(
+        (row) => row.osnId === osnId
+      );
+      if (landed.some((row) => row.verdict === "reject")) return "rejected";
+      if (landed.length && landed.every((row) => row.verdict === "approve")) {
+        return "approved";
+      }
+      const meId = me?.id;
+      if (
+        meId &&
+        currentUserOwesAttestation(packGardenId) &&
+        packIsRealized &&
+        teamSamplesReady(packGardenId) &&
+        openTeamReview.requiredEvidence.some(
+          (row) => row.osnId === osnId && row.ownerGithubId === meId
+        )
+      ) {
+        return "pending";
+      }
+      return null;
+    },
+    [me?.id, openTeamReview, packGardenId, packIsRealized]
+  );
+
+  const maybePublishAttestation = useCallback(async () => {
+    if (!packGardenId || !me || !openTeamReview) return;
+    if (!currentUserOwesAttestation(packGardenId)) return;
+    if (!packIsRealized) return;
+    const owed = openTeamReview.requiredEvidence.filter(
+      (row) => row.ownerGithubId === me.id
+    );
+    const verdicts = unpublishedVerdicts(packGardenId);
+    if (
+      !owed.every((row) => verdicts[evidenceKey(row.osnId, row.evidenceId)])
+    ) {
+      return;
+    }
+    const packRoot = packRef.current?.root_osn_id || "";
+    const loadedCommit = packLoadedCommitRef.current || "";
+    try {
+      await publishAttestation({
+        gardenId: packGardenId,
+        ownerGithubId: me.id,
+        packRoot,
+        packLoadedCommit: loadedCommit,
+        samples: Object.values(teamSamples).map((sample) => ({
+          osnId: sample.osnId,
+          evidenceId: sample.evidenceId,
+          artifactUrl: sample.artifactUrl,
+          sudUrl: sample.sudUrl,
+          sudText: sample.sudText,
+        })),
+      });
+    } catch (e) {
+      setStatusIsError(true);
+      setStatusText(e instanceof Error ? e.message : String(e));
+    }
+  }, [me, openTeamReview, packGardenId, packIsRealized, teamSamples]);
 
   const focusOsnName = useMemo(() => {
     if (!pack) return "";
@@ -810,9 +1316,22 @@ export function MainLayout() {
       selectPage(osnId);
       setScrollAnchor("doe");
       setTimeout(() => setScrollAnchor(null), 100);
+      if (
+        packGardenId &&
+        isGitPackGardenId(packGardenId) &&
+        getTeamReviewView(packGardenId).coordination.open
+      ) {
+        setEvidenceBuildId("team");
+        void loadClosedHistory(packGardenId).then(setHistoryRows);
+      } else {
+        setEvidenceBuildId("private");
+        if (packGardenId && isGitPackGardenId(packGardenId)) {
+          void loadClosedHistory(packGardenId).then(setHistoryRows);
+        }
+      }
       void openModalAfterPlayfieldDim(() => setEvidenceOpen(true));
     },
-    [openModalAfterPlayfieldDim, selectPage]
+    [openModalAfterPlayfieldDim, packGardenId, selectPage]
   );
 
   /** One-click jump from a chat title mention — same as left-panel OSN select (article top). */
@@ -868,6 +1387,7 @@ export function MainLayout() {
           volumeMark={volumeMark}
           volumeRootId={pack?.root_osn_id || null}
           canEditOsn={canEditOsn}
+          teamMarkForOsn={teamMarkForOsn}
         />
 
         <div className="flex-1 min-w-0" data-tegria-playfield-shell>
@@ -876,7 +1396,11 @@ export function MainLayout() {
             pages={pages}
             pageOrder={pageOrder}
             scrollToAnchor={scrollAnchor}
-            samples={samples}
+            samples={
+              openTeamReview && packIsRealized && Object.keys(teamSamples).length
+                ? representativeSamplesByOsn(teamSamples)
+                : samples
+            }
             contentDimmed={playfieldDimmed}
             contentDimMs={PLAYFIELD_DIM_MS}
             focusEpoch={focusEpoch}
@@ -885,6 +1409,9 @@ export function MainLayout() {
             onOutcomeEdit={handleOutcomeEdit}
             onOpenEvidence={openEvidence}
             canEditOsn={canEditOsn}
+            onBeginEdit={
+              isGitPackGardenId(packGardenId) ? handleBeginEdit : undefined
+            }
           />
         </div>
 
@@ -894,8 +1421,16 @@ export function MainLayout() {
               onClose={() => setChatOpen(false)}
               onSend={handleProposeOrEdit}
               busy={busy}
-              statusText={statusText}
-              statusIsError={statusIsError}
+              statusText={
+                teamRealizing || openTeamReview?.status === "building"
+                  ? teamProgressText || "Team realization is building."
+                  : statusText
+              }
+              statusIsError={
+                teamRealizing || openTeamReview?.status === "building"
+                  ? teamProgressIsError
+                  : statusIsError
+              }
               chatTitle={chatTitle || (pack ? CHAT_TITLE_EDIT : CHAT_TITLE_NEW_VOLUME)}
               contextLabel={
                 pack && focusOsnName ? focusOsnName : ""
@@ -920,6 +1455,12 @@ export function MainLayout() {
                       setBusy(true);
                       setStatusIsError(false);
                       try {
+                        const began = await beginEditSession(gardenId);
+                        if (!began.ok) {
+                          setStatusIsError(true);
+                          setStatusText(began.message);
+                          return;
+                        }
                         // "+" (intent) drafts: the adopter owns every OSN.
                         // Reverse-engineer drafts keep their labels (v0.2).
                         const adopter = meRef.current;
@@ -941,7 +1482,9 @@ export function MainLayout() {
                         setStatusText(
                           `Adopted into garden on ${result.workingBranch}. Quiet commits and Sync are enabled.`
                         );
+                        await endEditSession(gardenId);
                       } catch (e) {
+                        await endEditSession(gardenId);
                         setStatusIsError(true);
                         setStatusText(formatGitError(e));
                       } finally {
@@ -962,6 +1505,16 @@ export function MainLayout() {
         focusOsnId={activePageId}
         realizing={realizing}
         realizeVolumeRootId={realizeVolumeRootId}
+        teamRealizeGardenId={
+          teamRealizing
+            ? teamRealizeGardenId
+            : packGardenId && getTeamReviewView(packGardenId).coordination.open
+              ? packGardenId
+              : null
+        }
+        teamRealizeVolumeRootId={teamRealizeVolumeRootId}
+        teamRealizeStatus={teamRealizing ? teamProgressText : null}
+        onTeamRealize={handleTeamRealize}
         preferredGardenId={packGardenId}
         me={me}
         onActiveGardenTabChange={(tabId) => {
@@ -973,6 +1526,7 @@ export function MainLayout() {
             setPack(null);
             packRef.current = null;
             setPackGardenId(null);
+            setPackLoadedCommit(null);
             setPages({});
             setTreeData([]);
             setActivePageId("");
@@ -990,11 +1544,40 @@ export function MainLayout() {
             try {
               const binding = listGardenBindings().find((b) => b.id === gardenId);
               if (!binding) return;
-              const source = createGitHubPackageGardenSource(binding);
-              const envelope = await source.loadVolume(pack.root_osn_id);
-              const next = packFromEnvelope(envelope);
+              const open = getTeamReviewView(gardenId).coordination.open;
+              let next: OsngPack | null = null;
+              let loadedCommit: string | null = null;
+              if (
+                open?.realizedCommit &&
+                pack.root_osn_id === open.volumeRoot
+              ) {
+                const json = await loadRealizedVolumePack(
+                  gardenId,
+                  open.volumeRoot
+                );
+                next = json ? packFromEnvelope(JSON.parse(json)) : null;
+                loadedCommit = open.realizedCommit;
+              } else {
+                const source = createGitHubPackageGardenSource(binding);
+                const envelope = await source.loadVolume(pack.root_osn_id);
+                next = packFromEnvelope(envelope);
+                loadedCommit = await getBranchHead(
+                  getStoredPat() || "",
+                  binding.owner,
+                  binding.repo,
+                  binding.workingBranch || binding.defaultBranch || "main"
+                );
+              }
               if (!next) return;
               adoptPack(next, { status: "ready" });
+              setPackLoadedCommit(loadedCommit);
+              setPackIsRealized(
+                await cockpitPackIsRealized({
+                  gardenId,
+                  packRoot: next.root_osn_id,
+                  packLoadedCommit: loadedCommit,
+                })
+              );
             } catch (e) {
               setStatusIsError(true);
               setStatusText(formatGitError(e));
@@ -1008,7 +1591,8 @@ export function MainLayout() {
           open={evidenceOpen}
           onClose={() => setEvidenceOpen(false)}
           pack={pack}
-          samples={modalSamples}
+          samples={evidenceModalSamples}
+          readOnly={viewingHistory}
           initialOsnId={evidenceFocusOsnId}
           onFocusSample={focusEvidenceSample}
           canApproveOsn={canEditOsn}
@@ -1022,6 +1606,68 @@ export function MainLayout() {
             });
           }}
           onOpenOsn={openOsnFromChat}
+          teamReview={
+            viewingTeam && packGardenId
+              ? {
+                  active: true,
+                  packIsRealized,
+                  samplesReady: teamSamplesReady(packGardenId),
+                  owes: currentUserOwesAttestation(packGardenId),
+                  verdicts: unpublishedVerdicts(packGardenId),
+                  catchUpMessage:
+                    currentUserOwesAttestation(packGardenId) && !packIsRealized
+                      ? CATCH_UP_SYNC_MESSAGE
+                      : null,
+                  onVerdict: (osnId, evidenceId, verdict) => {
+                    setUnpublishedVerdict(
+                      packGardenId,
+                      evidenceKey(osnId, evidenceId),
+                      verdict
+                    );
+                    void maybePublishAttestation();
+                  },
+                }
+              : null
+          }
+          buildChoices={[
+            ...(openTeamReview ? [{ id: "team", label: "Team build" }] : []),
+            { id: "private", label: "Private build" },
+            ...historyRows.map((row) => ({
+              id: `history:${row.id}`,
+              label: row.id,
+            })),
+          ]}
+          selectedBuildId={evidenceBuildId}
+          onSelectBuild={(id) => {
+            setEvidenceBuildId(id);
+            if (id.startsWith("history:") && packGardenId) {
+              const reviewId = id.slice("history:".length);
+              void loadClosedBuildSamples(packGardenId, reviewId).then(
+                (rows) => {
+                  const runId = reviewId;
+                  setHistorySamples(
+                    rows.map((row) => ({
+                      osnId: row.osnId,
+                      runId,
+                      cohortOsnIds: rows.map((item) => item.osnId),
+                      approved: false,
+                      revision: "current",
+                      evidenceId: row.evidenceId,
+                      kind: "",
+                      artifactUrl: row.artifactUrl,
+                      mediaType: row.mediaType,
+                      notes: row.notes,
+                      sudUrl: row.sudUrl,
+                      sudText: row.sudText,
+                      sudMediaKind: row.sudMediaKind,
+                      sudError: null,
+                    }))
+                  );
+                }
+              );
+            }
+          }}
+          history={historyRows}
         />
       ) : null}
 

@@ -52,6 +52,13 @@ import {
   flushPendingQuietCommit,
   rememberPackageSnapshot,
 } from "./quietCommitScheduler";
+import {
+  assertSyncLeaseAlive,
+  catchUpToRealizedCommit,
+  getTeamReviewView,
+  refreshTeamReviewNow,
+  withSyncLease,
+} from "./teamReviewRuntime";
 
 export type SyncConflictFile = {
   path: string;
@@ -391,6 +398,18 @@ async function ensureSyncPullRequest(
 }
 
 export async function syncLandGarden(gardenId: string): Promise<SyncLandResult> {
+  try {
+    return await withSyncLease(gardenId, () => syncLandGardenUnlocked(gardenId));
+  } catch (e) {
+    return {
+      status: "blocked",
+      pullNumber: null,
+      message: e instanceof Error ? e.message : String(e),
+    };
+  }
+}
+
+async function syncLandGardenUnlocked(gardenId: string): Promise<SyncLandResult> {
   const token = getStoredPat();
   if (!token) {
     return { status: "blocked", pullNumber: null, message: "No GitHub PAT stored." };
@@ -405,6 +424,16 @@ export async function syncLandGarden(gardenId: string): Promise<SyncLandResult> 
   }
 
   await flushPendingQuietCommit();
+  await refreshTeamReviewNow(gardenId);
+  const open = getTeamReviewView(gardenId).coordination.open;
+  if (open) {
+    const caught = await catchUpToRealizedCommit(gardenId);
+    return {
+      status: "noop",
+      pulled: caught.pulled,
+      message: caught.message,
+    };
+  }
   await ensureManifestV2OnBranch(gardenId);
   binding = getGardenBinding(gardenId) || binding;
 
@@ -472,6 +501,15 @@ export async function syncLandGarden(gardenId: string): Promise<SyncLandResult> 
       ...buildGardenFromPackageRoot(replay.files),
     });
 
+    if (!(await assertSyncLeaseAlive(gardenId))) {
+      return {
+        status: "blocked",
+        pullNumber: binding.openPrNumber,
+        message:
+          "The Sync session expired before landing. The default branch was left unchanged.",
+      };
+    }
+
     if (!defaultIsProtected) {
       const ff = await tryFastForwardBranch({
         ...repo,
@@ -503,6 +541,24 @@ export async function syncLandGarden(gardenId: string): Promise<SyncLandResult> 
       binding
     );
     binding = pr.binding;
+    if (!(await assertSyncLeaseAlive(gardenId))) {
+      const defaultTip = await getBranchHead(
+        token,
+        binding.owner,
+        binding.repo,
+        defaultBranch
+      );
+      if (defaultTip === replay.commitSha) {
+        landed = true;
+        break;
+      }
+      return {
+        status: "blocked",
+        pullNumber: pr.pullNumber,
+        message:
+          "The Sync session expired before landing. The default branch was left unchanged.",
+      };
+    }
     const land = await landSyncPull({
       ...repo,
       pullNumber: pr.pullNumber,

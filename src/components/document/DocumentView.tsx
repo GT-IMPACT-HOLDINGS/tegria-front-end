@@ -36,6 +36,8 @@ interface DocumentViewProps {
    * Omitted = every OSN is editable (Samples, drafts).
    */
   canEditOsn?: (osnId: string) => boolean;
+  /** Acquire an edit lease before a Git editing session. False cancels the edit. */
+  onBeginEdit?: () => Promise<boolean>;
 }
 
 function EditableBlock({
@@ -45,6 +47,7 @@ function EditableBlock({
   quoteHighlights = [],
   readOnly = false,
   onCommit,
+  onBeginEdit,
 }: {
   pageId: string;
   blockId: string;
@@ -54,6 +57,7 @@ function EditableBlock({
   quoteHighlights?: string[];
   readOnly?: boolean;
   onCommit?: (text: string) => void;
+  onBeginEdit?: () => Promise<boolean>;
 }) {
   const ref = useRef<HTMLElement>(null);
   const lastPaint = useRef<string | null>(null);
@@ -81,9 +85,18 @@ function EditableBlock({
 
   const handleFocus = useCallback(() => {
     if (readOnly) return;
-    setEditing(true);
-    if (ref.current) ref.current.textContent = defaultText;
-  }, [defaultText, readOnly]);
+    void (async () => {
+      if (onBeginEdit) {
+        const allowed = await onBeginEdit();
+        if (!allowed) {
+          ref.current?.blur();
+          return;
+        }
+      }
+      setEditing(true);
+      if (ref.current) ref.current.textContent = defaultText;
+    })();
+  }, [defaultText, onBeginEdit, readOnly]);
 
   const handleBlur = useCallback(() => {
     setEditing(false);
@@ -114,6 +127,7 @@ function OsnArticle({
   readOnly = false,
   onOutcomeEdit,
   onOpenEvidence,
+  onBeginEdit,
 }: {
   page: PageData;
   samples: Record<string, SessionSample>;
@@ -122,6 +136,7 @@ function OsnArticle({
   readOnly?: boolean;
   onOutcomeEdit?: DocumentViewProps["onOutcomeEdit"];
   onOpenEvidence?: DocumentViewProps["onOpenEvidence"];
+  onBeginEdit?: DocumentViewProps["onBeginEdit"];
 }) {
   const sample = samples[page.id];
   const doe = doePresentation(sample);
@@ -143,6 +158,7 @@ function OsnArticle({
         className={`${strong} font-bold text-[34px] overflow-hidden`}
         quoteHighlights={quoteHighlights}
         readOnly={readOnly}
+        onBeginEdit={onBeginEdit}
       />
       {readOnly && page.ownerLogin ? (
         <p className="text-text-muted text-xs -mt-8">
@@ -173,6 +189,7 @@ function OsnArticle({
                 className={`${strong} font-semibold text-lg`}
                 quoteHighlights={quoteHighlights}
                 readOnly={readOnly}
+                onBeginEdit={onBeginEdit}
               />
               {isDoe ? (
                 <button
@@ -219,6 +236,7 @@ function OsnArticle({
                     className={`${body} text-[14.5px] leading-relaxed`}
                     quoteHighlights={quoteHighlights}
                     readOnly={readOnly}
+                    onBeginEdit={onBeginEdit}
                     onCommit={
                       isSpec
                         ? (text) =>
@@ -242,6 +260,7 @@ function OsnArticle({
                     className={`${body} text-[14.5px] leading-relaxed list-disc ml-5`}
                     quoteHighlights={quoteHighlights}
                     readOnly={readOnly}
+                    onBeginEdit={onBeginEdit}
                     onCommit={
                       isDoe && bi === 0
                         ? (text) => onOutcomeEdit?.(page.id, "doe", text)
@@ -258,6 +277,12 @@ function OsnArticle({
                     contentEditable={!readOnly}
                     suppressContentEditableWarning
                     className={`${body} text-[14.5px] leading-relaxed outline-none rounded-sm focus:ring-1 focus:ring-border-default/30 px-1 -mx-1`}
+                    onFocus={(e) => {
+                      if (readOnly || !onBeginEdit) return;
+                      void onBeginEdit().then((allowed) => {
+                        if (!allowed) e.currentTarget.blur();
+                      });
+                    }}
                     dangerouslySetInnerHTML={{
                       __html: `<strong class="${strong} font-semibold">${block.label}</strong> ${block.text}`,
                     }}
@@ -275,6 +300,7 @@ function OsnArticle({
                     className={`${quote} text-[14.5px] leading-relaxed italic`}
                     quoteHighlights={quoteHighlights}
                     readOnly={readOnly}
+                    onBeginEdit={onBeginEdit}
                   />
                 );
               }
@@ -302,6 +328,7 @@ export function DocumentView({
   onOutcomeEdit,
   onOpenEvidence,
   canEditOsn,
+  onBeginEdit,
 }: DocumentViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const ignoreSpyUntilRef = useRef(0);
@@ -521,6 +548,7 @@ export function DocumentView({
                     readOnly={canEditOsn ? !canEditOsn(p.id) : false}
                     onOutcomeEdit={onOutcomeEdit}
                     onOpenEvidence={onOpenEvidence}
+                    onBeginEdit={onBeginEdit}
                   />
                 </div>
               );

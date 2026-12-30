@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CloseIcon, PlusIcon } from "../icons";
 import {
   ADD_GARDEN_TAB_ID,
@@ -38,6 +38,23 @@ import {
 } from "../../lib/git/syncLand";
 import { formatStoreError, type StoreGarden } from "../../lib/osngStoreClient";
 import type { GitHubIdentity } from "../../lib/git/githubPatAuth";
+import {
+  beginEditSession,
+  currentUserOwesAttestation,
+  dropAllTeamOffers,
+  dropTeamOffer,
+  endEditSession,
+  evaluateQuietOffer,
+  getTeamReviewView,
+  refreshTeamReviewNow,
+  subscribeTeamReview,
+  syncClosedForCurrentUser,
+} from "../../lib/git/teamReviewRuntime";
+import {
+  SYNC_WAIT_HOVER,
+  TEAM_ACCEPT_LINE,
+  TEAM_OFFER_LINE,
+} from "../../lib/git/teamReviewRepo";
 import { canMutateOsn } from "../../lib/ownership";
 import {
   getSessionSelectedOwners,
@@ -63,7 +80,11 @@ import {
   type AddGardenConnectPayload,
 } from "./AddGardenConnectCard";
 import { ConflictResolvePanel } from "./ConflictResolvePanel";
-import { GardenTopBoard, type GardenOpenSelection } from "./GardenTopBoard";
+import {
+  FOCUS_BREATH_PERIOD_S,
+  GardenTopBoard,
+  type GardenOpenSelection,
+} from "./GardenTopBoard";
 import { OwnerHighlightDropdown } from "./OwnerHighlightDropdown";
 
 interface GardenBoardModalProps {
@@ -75,6 +96,13 @@ interface GardenBoardModalProps {
   realizing?: boolean;
   /** Volume root frozen at Realize start for the pulsing constellation. */
   realizeVolumeRootId?: string | null;
+  /** Git garden currently running a team Realize. */
+  teamRealizeGardenId?: string | null;
+  teamRealizeVolumeRootId?: string | null;
+  /** After a quiet Sync, start team Realize from a volume click. */
+  onTeamRealize?: (gardenId: string, volumeRootId: string) => Promise<void>;
+  /** Git wait status shown on the gallery while the offer is being accepted. */
+  teamRealizeStatus?: string | null;
   /** Prefer this garden tab when the gallery opens (open pack’s garden). */
   preferredGardenId?: string | null;
   /** Current user (GitHub identity) — gates link edits on Git boards. */
@@ -102,6 +130,10 @@ export function GardenBoardModal({
   focusOsnId,
   realizing = false,
   realizeVolumeRootId = null,
+  teamRealizeGardenId = null,
+  teamRealizeVolumeRootId = null,
+  onTeamRealize,
+  teamRealizeStatus = null,
   preferredGardenId = null,
   me = null,
   onActiveGardenTabChange,
@@ -124,11 +156,45 @@ export function GardenBoardModal({
     repo: string;
   } | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [tabBreath, setTabBreath] = useState(1);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [conflictFiles, setConflictFiles] = useState<SyncConflictFile[] | null>(
     null
   );
   const [opening, setOpening] = useState(false);
+  const [teamAccepting, setTeamAccepting] = useState(false);
+  const [teamAcceptVolumeRootId, setTeamAcceptVolumeRootId] = useState<
+    string | null
+  >(null);
+  const [reviewEpoch, setReviewEpoch] = useState(0);
+
+  useEffect(() => {
+    const anyBuilding = gitSources.some((src) => {
+      if (src.kind !== "git") return false;
+      return (
+        currentUserOwesAttestation(src.id) &&
+        getTeamReviewView(src.id).coordination.open?.status === "building"
+      );
+    });
+    if (!anyBuilding) {
+      setTabBreath(1);
+      return;
+    }
+    let raf = 0;
+    const started = performance.now();
+    const tick = (now: number) => {
+      const t = (now - started) / 1000;
+      setTabBreath(
+        0.45 +
+          0.55 *
+            (0.5 +
+              0.5 * Math.sin((2 * Math.PI * t) / FOCUS_BREATH_PERIOD_S))
+      );
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [gitSources, reviewEpoch]);
   const [selectedOwners, setSelectedOwners] = useState<string[]>(() =>
     getSessionSelectedOwners()
   );
@@ -174,11 +240,30 @@ export function GardenBoardModal({
     const bump = () => setGraphEpoch((n) => n + 1);
     const offGraph = subscribeSessionGraph(bump);
     const offDrafts = subscribeSessionDrafts(bump);
+    const offReview = subscribeTeamReview(() => setReviewEpoch((n) => n + 1));
     return () => {
       offGraph();
       offDrafts();
+      offReview();
     };
   }, []);
+
+  useEffect(() => {
+    if (!open) {
+      void dropAllTeamOffers();
+      return;
+    }
+    void refreshTeamReviewNow();
+  }, [open]);
+
+  const previousTabRef = useRef<GalleryTabId>(activeTab);
+  useEffect(() => {
+    const previous = previousTabRef.current;
+    previousTabRef.current = activeTab;
+    if (!open || previous === activeTab) return;
+    if (previous === SAMPLES_GARDEN_ID || previous === ADD_GARDEN_TAB_ID) return;
+    void dropTeamOffer(previous);
+  }, [activeTab, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -222,6 +307,7 @@ export function GardenBoardModal({
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       if (isGardenLinkPickActive()) return;
+        void dropAllTeamOffers();
       onClose();
     };
     window.addEventListener("keydown", onKey);
@@ -244,6 +330,14 @@ export function GardenBoardModal({
     [mergedGarden]
   );
   const selectedSet = useMemo(() => new Set(selectedOwners), [selectedOwners]);
+  const activeGitId =
+    activeSource && activeSource.kind === "git" ? activeSource.id : null;
+  const reviewView = activeGitId ? getTeamReviewView(activeGitId) : null;
+  const offerVisible = Boolean(reviewView?.offer && showGitBoard);
+  const openReview = reviewView?.coordination.open || null;
+  const syncClosed = activeGitId ? syncClosedForCurrentUser(activeGitId) : false;
+  void reviewEpoch;
+
   const showDraftHint = useMemo(
     () =>
       Boolean(
@@ -328,6 +422,11 @@ export function GardenBoardModal({
 
   async function handleGraphEdited() {
     if (!activeSource || activeSource.kind !== "git") return;
+    const began = await beginEditSession(activeSource.id);
+    if (!began.ok) {
+      setError(began.message);
+      return;
+    }
     onGardenGraphEdited?.(activeSource.id);
     try {
       await commitGardenGraphEdits(activeSource.id);
@@ -336,6 +435,7 @@ export function GardenBoardModal({
       clearSessionGraphOverrides(g.nodes.map((n) => n.id));
       setGarden(g);
       onGardenSynced?.(activeSource.id);
+      await endEditSession(activeSource.id);
     } catch (e) {
       setError(formatGitError(e));
     }
@@ -379,7 +479,8 @@ export function GardenBoardModal({
       } else if (result.status === "noop") {
         setConflictFiles(null);
         setSyncMessage(result.message);
-        if (result.pulled) {
+        const open = getTeamReviewView(activeSource.id).coordination.open;
+        if (result.pulled || open) {
           const g = await activeSource.loadGarden();
           clearSessionGraphOverrides(g.nodes.map((n) => n.id));
           setGarden(g);
@@ -390,6 +491,12 @@ export function GardenBoardModal({
         setError(result.message);
       } else {
         setSyncMessage(result.message);
+      }
+      if (
+        result.status === "landed" ||
+        result.status === "noop"
+      ) {
+        await evaluateQuietOffer(activeSource.id);
       }
     } catch (e) {
       setError(formatGitError(e));
@@ -505,7 +612,12 @@ export function GardenBoardModal({
               >
                 {samplesSource.label}
               </button>
-              {gitSources.map((src) => (
+              {gitSources.map((src) => {
+                const owes = currentUserOwesAttestation(src.id);
+                const building =
+                  getTeamReviewView(src.id).coordination.open?.status ===
+                  "building";
+                return (
                 <button
                   key={src.id}
                   type="button"
@@ -514,12 +626,16 @@ export function GardenBoardModal({
                   id={`garden-tab-${src.id}`}
                   className={`${tabBtn} ${
                     activeTab === src.id ? tabActive : tabIdle
-                  }`}
+                  } ${owes ? "text-status-ready" : ""}`}
+                  style={
+                    owes && building ? { opacity: tabBreath } : undefined
+                  }
                   onClick={() => setActiveTab(src.id)}
                 >
                   {src.label}
                 </button>
-              ))}
+                );
+              })}
               <button
                 type="button"
                 role="tab"
@@ -567,10 +683,17 @@ export function GardenBoardModal({
                 <div className="flex-1" />
                 <button
                   type="button"
-                  disabled={syncing}
-                  onClick={() => void runSyncForActiveGit()}
+                  disabled={syncing || syncClosed}
+                  onClick={() => {
+                    if (syncClosed) return;
+                    void runSyncForActiveGit();
+                  }}
                   className="shrink-0 px-2 py-1 rounded-md text-xs text-text-primary bg-white/10 hover:bg-white/15 disabled:opacity-50"
-                  title="Squash-merge working branch onto default"
+                  title={
+                    syncClosed
+                      ? SYNC_WAIT_HOVER
+                      : "Squash-merge working branch onto default"
+                  }
                 >
                   {syncing ? "Syncing…" : "Sync"}
                 </button>
@@ -636,6 +759,16 @@ export function GardenBoardModal({
                   {error}
                 </p>
               )}
+              {teamAccepting && (
+                <p className="text-text-primary text-sm px-2 pb-2 shrink-0 whitespace-pre-wrap">
+                  {teamRealizeStatus || TEAM_ACCEPT_LINE}
+                </p>
+              )}
+              {offerVisible && !teamAccepting && (
+                <p className="text-text-primary text-sm px-2 pb-2 shrink-0">
+                  {TEAM_OFFER_LINE}
+                </p>
+              )}
               {showGitBoard && syncMessage && (
                 <p className="text-text-muted text-xs px-2 pb-2 whitespace-pre-wrap shrink-0">
                   {syncMessage}
@@ -660,13 +793,47 @@ export function GardenBoardModal({
                   <GardenTopBoard
                     garden={mergedGarden}
                     focusOsnId={focusOsnId}
-                    realizing={realizing && showSamplesBoard}
+                    realizing={
+                      (realizing && showSamplesBoard) ||
+                      Boolean(showGitBoard && teamAccepting) ||
+                      Boolean(
+                        showGitBoard &&
+                          teamRealizeGardenId &&
+                          activeSource?.id === teamRealizeGardenId
+                      ) ||
+                      Boolean(
+                        showGitBoard && openReview?.status === "building"
+                      )
+                    }
                     realizeVolumeRootId={
-                      showSamplesBoard ? realizeVolumeRootId : null
+                      showSamplesBoard
+                        ? realizeVolumeRootId
+                        : teamAcceptVolumeRootId ||
+                          teamRealizeVolumeRootId ||
+                          (openReview?.status === "building"
+                            ? openReview.volumeRoot
+                            : null)
+                    }
+                    reviewHoldVolumeRootId={
+                      showGitBoard && openReview?.status === "review"
+                        ? openReview.volumeRoot
+                        : null
                     }
                     selectedOwners={selectedSet}
                     gardenId={activeSource?.id || SAMPLES_GARDEN_ID}
                     onGraphEdited={showGitBoard ? handleGraphEdited : undefined}
+                    onBeginEdit={
+                      showGitBoard && activeSource
+                        ? async () => {
+                            const began = await beginEditSession(activeSource.id);
+                            if (!began.ok) {
+                              setError(began.message);
+                              return false;
+                            }
+                            return true;
+                          }
+                        : undefined
+                    }
                     canEditOsn={
                       showGitBoard
                         ? (osnId) =>
@@ -678,9 +845,27 @@ export function GardenBoardModal({
                         : undefined
                     }
                     onOpen={async (selection) => {
-                      setOpening(true);
                       setError(null);
+                      const acceptingOffer = Boolean(
+                        offerVisible &&
+                          showGitBoard &&
+                          activeSource &&
+                          onTeamRealize
+                      );
+                      if (acceptingOffer) {
+                        setTeamAccepting(true);
+                        setTeamAcceptVolumeRootId(selection.volumeRootId);
+                      } else {
+                        setOpening(true);
+                      }
                       try {
+                        if (acceptingOffer && activeSource && onTeamRealize) {
+                          await onTeamRealize(
+                            activeSource.id,
+                            selection.volumeRootId
+                          );
+                          return;
+                        }
                         await onOpenVolume(selection);
                       } catch (e) {
                         setError(
@@ -690,12 +875,14 @@ export function GardenBoardModal({
                         );
                       } finally {
                         setOpening(false);
+                        setTeamAccepting(false);
+                        setTeamAcceptVolumeRootId(null);
                       }
                     }}
                   />
                 </div>
               )}
-              {opening && (
+              {opening && !teamAccepting && (
                 <p className="absolute bottom-4 left-6 text-text-muted text-sm">
                   Opening pack
                 </p>

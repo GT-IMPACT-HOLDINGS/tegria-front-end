@@ -25,6 +25,8 @@ interface SidebarProps {
   volumeRootId?: string | null;
   /** Ownership gate: false mutes the OSN label (owned by someone else). */
   canEditOsn?: (osnId: string) => boolean;
+  /** Team attestation marks beside the owner name. */
+  teamMarkForOsn?: (osnId: string) => "pending" | "approved" | "rejected" | null;
 }
 
 export function Sidebar({
@@ -43,6 +45,7 @@ export function Sidebar({
   volumeMark = "hidden",
   volumeRootId = null,
   canEditOsn,
+  teamMarkForOsn,
 }: SidebarProps) {
   const actionsDisabled = busy || realizing || reverseEngineering;
 
@@ -234,6 +237,15 @@ export function Sidebar({
                     {item.ownerLogin}
                   </span>
                 ) : null}
+                {(() => {
+                  const teamMark = teamMarkForOsn?.(item.id) || null;
+                  if (!teamMark) return null;
+                  return (
+                    <span className="ml-1 inline-flex align-middle" title={teamMark}>
+                      <EvidenceMarkIcon mark={teamMark} size={12} />
+                    </span>
+                  );
+                })()}
               </span>
               {showVolumeMark ? (
                 <span className="mr-3 shrink-0" title="Volume approval">

@@ -22,6 +22,11 @@ import {
 } from "./githubPackageRepo";
 import { getStoredIdentity, getStoredPat } from "./githubPatAuth";
 import {
+  assertCommitSession,
+  editSessionId,
+  markSessionWrote,
+} from "./teamReviewRuntime";
+import {
   buildInventoryManifest,
   defaultOsnYamlFileName,
   effectiveManifestVersion,
@@ -38,11 +43,13 @@ import {
 type Pending = {
   gardenId: string;
   pack: OsngPack;
+  sessionId: string | null;
 };
 
 /** Latest pack waiting to land; coalesced across rapid session-end events. */
 let pending: Pending | null = null;
 let chain: Promise<void> = Promise.resolve();
+let lastFlushError: unknown = null;
 
 function enqueueFlush(): void {
   chain = chain
@@ -51,13 +58,17 @@ function enqueueFlush(): void {
       while (pending) {
         const job = pending;
         pending = null;
-        try {
-          await flushQuietCommit(job.gardenId, job.pack);
-        } catch (err) {
-          console.warn("[tegria] quiet commit failed:", err);
-        }
+        await flushQuietCommit(job.gardenId, job.pack, job.sessionId);
       }
     });
+  chain = chain.then(
+    () => {
+      lastFlushError = null;
+    },
+    (err) => {
+      lastFlushError = err;
+    }
+  );
 }
 
 /** In-memory package snapshot per garden (refreshed on load / after commit). */
@@ -112,7 +123,8 @@ async function refreshSnapshot(
 
 async function flushQuietCommit(
   gardenId: string,
-  packIn: OsngPack
+  packIn: OsngPack,
+  sessionId: string | null
 ): Promise<void> {
   if (!isGitPackGardenId(gardenId)) return;
   const token = getStoredPat();
@@ -170,6 +182,12 @@ async function flushQuietCommit(
     });
   if (!updates.length) return;
 
+  if (!(await assertCommitSession(gardenId, sessionId))) {
+    throw new Error(
+      "The editing session expired and the edits were discarded."
+    );
+  }
+
   const upgradedManifest =
     priorVersion < MANIFEST_VERSION_INVENTORY &&
     updates.some((u) => u.path === "manifest.json");
@@ -182,6 +200,7 @@ async function flushQuietCommit(
     message: quietCommitMessage(changedIds, upgradedManifest),
     updates,
   });
+  if (sessionId) markSessionWrote(gardenId);
 
   // Apply committed text into the in-memory snapshot so the next diff is clean.
   const nextText = { ...snap.textByPath };
@@ -221,9 +240,10 @@ async function flushQuietCommit(
  * Queued on the same chain as pack quiet commits so Sync waits for it.
  */
 export function commitGardenGraphEdits(gardenId: string): Promise<void> {
+  const sessionId = editSessionId(gardenId);
   const run = chain
     .catch(() => undefined)
-    .then(() => flushGardenGraphEdits(gardenId));
+    .then(() => flushGardenGraphEdits(gardenId, sessionId));
   chain = run.catch(() => undefined);
   return run;
 }
@@ -232,7 +252,10 @@ function sameIds(a: string[], b: string[]): boolean {
   return a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
-async function flushGardenGraphEdits(gardenId: string): Promise<void> {
+async function flushGardenGraphEdits(
+  gardenId: string,
+  sessionId: string | null
+): Promise<void> {
   if (!isGitPackGardenId(gardenId)) return;
   const token = getStoredPat();
   if (!token) throw new Error("No GitHub PAT stored.");
@@ -282,6 +305,12 @@ async function flushGardenGraphEdits(gardenId: string): Promise<void> {
   }
   if (!updates.length) return;
 
+  if (!(await assertCommitSession(gardenId, sessionId))) {
+    throw new Error(
+      "The editing session expired and the edits were discarded."
+    );
+  }
+
   const inventory = buildInventoryManifest(
     snap.manifest,
     nextById,
@@ -300,6 +329,7 @@ async function flushGardenGraphEdits(gardenId: string): Promise<void> {
     message: quietCommitMessage(changedIds, false),
     updates,
   });
+  if (sessionId) markSessionWrote(gardenId);
 
   const nextText = { ...snap.textByPath };
   for (const u of updates) nextText[u.path] = u.content;
@@ -398,14 +428,20 @@ export function requestQuietCommit(
 ): void {
   const id = String(gardenId || "").trim();
   if (!isGitPackGardenId(id) || !pack) return;
-  pending = { gardenId: id, pack };
+  pending = { gardenId: id, pack, sessionId: editSessionId(id) };
   enqueueFlush();
 }
 
 /** Await any queued / in-flight quiet commit (Sync calls this first). */
 export async function flushPendingQuietCommit(): Promise<void> {
   enqueueFlush();
-  await chain;
+  try {
+    await chain;
+  } catch (err) {
+    lastFlushError = err;
+    throw err;
+  }
+  if (lastFlushError) throw lastFlushError;
 }
 
 export type { PackageFileUpdate };

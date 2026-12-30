@@ -7,7 +7,7 @@ interface EvidenceMarkIconProps {
   className?: string;
 }
 
-/** Compact DoE glyph: blank / empty rect / check. Grey when stale or none. */
+/** Compact DoE glyph: blank / empty rect / check / reject. Grey when stale or none. */
 export function EvidenceMarkIcon({
   mark,
   stale = false,
@@ -27,18 +27,7 @@ export function EvidenceMarkIcon({
       style={{ color, opacity }}
       aria-hidden
     >
-      {mark === "none" ? null : mark === "pending" ? (
-        <rect
-          x="3.25"
-          y="3.25"
-          width="9.5"
-          height="9.5"
-          rx="1.5"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.5"
-        />
-      ) : (
+      {mark === "none" ? null : (
         <>
           <rect
             x="3.25"
@@ -50,14 +39,25 @@ export function EvidenceMarkIcon({
             stroke="currentColor"
             strokeWidth="1.5"
           />
-          <path
-            d="M5 8.2l2 2 4-4.2"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.5"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
+          {mark === "approved" ? (
+            <path
+              d="M5 8.2l2 2 4-4.2"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          ) : null}
+          {mark === "rejected" ? (
+            <path
+              d="M5.4 5.4l5.2 5.2M10.6 5.4l-5.2 5.2"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+            />
+          ) : null}
         </>
       )}
     </svg>

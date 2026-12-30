@@ -240,6 +240,11 @@ export async function loadPackageRepo(
   const octokit = createOctokit(token);
   const meta = await getRepoMeta(octokit, owner, repo);
   const branch = (ref || meta.defaultBranch).trim() || meta.defaultBranch;
+  if (branch === "tegria/review") {
+    throw new GitHubRepoError(
+      "tegria/review is coordination state, not an OSNG package."
+    );
+  }
   const files = await readPackageRootFiles(octokit, owner, repo, branch);
   try {
     const built = buildGardenFromPackageRoot(files);
@@ -338,7 +343,7 @@ export async function resolvePackageReadRef(args: {
   preferred?: string | null;
 }): Promise<string> {
   const preferred = String(args.preferred || "").trim();
-  if (preferred) {
+  if (preferred && preferred !== "tegria/review") {
     try {
       if (
         await branchExists(args.token, args.owner, args.repo, preferred)
@@ -370,7 +375,7 @@ export async function ensureWorkingBranch(args: {
 }): Promise<string | null> {
   const { token, owner, repo, defaultBranch } = args;
   const preferred = String(args.preferred || "").trim();
-  if (preferred) {
+  if (preferred && preferred !== "tegria/review") {
     if (await branchExists(token, owner, repo, preferred)) {
       return preferred;
     }
@@ -410,6 +415,11 @@ export async function commitPackageFiles(args: {
   updates: PackageFileUpdate[];
 }): Promise<{ commitSha: string }> {
   const { token, owner, repo, branch, message, updates } = args;
+  if (branch === "tegria/review") {
+    throw new GitHubRepoError(
+      "Refusing to write OSNG package files onto tegria/review."
+    );
+  }
   if (!updates.length) {
     return { commitSha: "" };
   }
@@ -511,7 +521,12 @@ export async function deleteBranch(args: {
   branch: string;
 }): Promise<void> {
   const { token, owner, repo, branch } = args;
-  if (!branch || branch === "main" || branch === "master") {
+  if (
+    !branch ||
+    branch === "main" ||
+    branch === "master" ||
+    branch === "tegria/review"
+  ) {
     throw new GitHubRepoError(`Refusing to delete protected branch name: ${branch}`);
   }
   const octokit = createOctokit(token);
@@ -538,16 +553,20 @@ export async function createSyncPullRequest(args: {
   head: string;
   base: string;
   packageId: string;
+  title?: string;
+  body?: string;
 }): Promise<{ number: number; htmlUrl: string }> {
   const octokit = createOctokit(args.token);
   try {
     const { data } = await octokit.rest.pulls.create({
       owner: args.owner,
       repo: args.repo,
-      title: `tegria: sync OSNG package ${args.packageId}`,
+      title: args.title || `tegria: sync OSNG package ${args.packageId}`,
       head: args.head,
       base: args.base,
-      body: "Temporary Tegria Sync PR — squash-merged automatically when clean.",
+      body:
+        args.body ||
+        "Temporary Tegria Sync PR — squash-merged automatically when clean.",
     });
     return { number: data.number, htmlUrl: data.html_url };
   } catch (e) {
@@ -905,7 +924,8 @@ export async function forceUpdateWorkingBranch(args: {
     !branch ||
     branch === args.defaultBranch ||
     branch === "main" ||
-    branch === "master"
+    branch === "master" ||
+    branch === "tegria/review"
   ) {
     throw new GitHubRepoError(`Refusing to force-update protected branch name: ${branch}`);
   }
