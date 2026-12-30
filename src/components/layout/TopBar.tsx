@@ -1,6 +1,8 @@
+import { useCallback, useState } from "react";
 import { Avatar } from "../ui/Avatar";
 import { BellIcon, CubeIcon, SearchIcon, TergiaLogo } from "../icons";
 import type { GitHubIdentity } from "../../lib/git/githubPatAuth";
+import { AboutTegriaModal } from "./AboutTegriaModal";
 
 interface TopBarProps {
   chatOpen: boolean;
@@ -10,11 +12,28 @@ interface TopBarProps {
 }
 
 export function TopBar({ chatOpen, onToggleChat, me = null }: TopBarProps) {
+  const [aboutOpen, setAboutOpen] = useState(false);
+  const closeAbout = useCallback(() => setAboutOpen(false), []);
+
   return (
     <header className="flex h-[60px] items-center justify-between px-6 bg-bg-primary">
       <div className="flex items-center gap-2">
-        <TergiaLogo size={40} className="opacity-80" />
+        <button
+          type="button"
+          onClick={() => setAboutOpen(true)}
+          title="About Tegria"
+          aria-label="About Tegria"
+          aria-haspopup="dialog"
+          aria-expanded={aboutOpen}
+          className="flex items-center justify-center rounded-[6px] hover:opacity-100"
+        >
+          <TergiaLogo size={40} className="opacity-80" />
+        </button>
       </div>
+
+      {aboutOpen ? (
+        <AboutTegriaModal open onClose={closeAbout} />
+      ) : null}
 
       <div className="flex items-center gap-2">
         <button
