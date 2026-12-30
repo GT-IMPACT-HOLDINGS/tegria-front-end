@@ -71,6 +71,10 @@ interface GardenTopBoardProps {
    * is set). Checked on the descendant OSN, whose YAML stores the link.
    */
   canEditOsn?: (osnId: string) => boolean;
+  /** Steady review halo after a team build is ready. */
+  reviewHoldVolumeRootId?: string | null;
+  /** Acquire an edit lease before a Git link edit. False cancels the edit. */
+  onBeginEdit?: () => Promise<boolean>;
 }
 
 /** Volume roots that contain ≥1 OSN in the cited-spec cone of `seedRootId`. */
@@ -113,7 +117,7 @@ const HALO_PEAK_NORMAL = 0.22;
 /** Peak opacity for cone-breathing halos (+50% vs prior 2× normal). */
 const HALO_PEAK_FOCUSED = HALO_PEAK_NORMAL * 2 * 1.5;
 /** Cone volume halos breathe 0→1→0 once every this many seconds. */
-const FOCUS_BREATH_PERIOD_S = 6;
+export const FOCUS_BREATH_PERIOD_S = 6;
 const ZOOM_MIN = 0.35;
 const ZOOM_MAX = 4;
 const ZOOM_STEP = 1.12;
@@ -326,6 +330,8 @@ export function GardenTopBoard({
   selectedOwners,
   onGraphEdited,
   canEditOsn,
+  reviewHoldVolumeRootId = null,
+  onBeginEdit,
 }: GardenTopBoardProps) {
   const highlightOwners = selectedOwners ?? EMPTY_OWNER_SET;
   /** Ownership applies to Git link edits only; Samples edits stay session-only. */
@@ -406,7 +412,11 @@ export function GardenTopBoard({
 
   useEffect(() => {
     // Animate while focus cue or realize pulse needs the envelope.
-    if (!focusOsnId && !(realizing && realizeVolumeRootId)) {
+    if (
+      !focusOsnId &&
+      !(realizing && realizeVolumeRootId) &&
+      !reviewHoldVolumeRootId
+    ) {
       setFocusBreath(0);
       return;
     }
@@ -422,7 +432,7 @@ export function GardenTopBoard({
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [focusOsnId, realizing, realizeVolumeRootId]);
+  }, [focusOsnId, realizing, realizeVolumeRootId, reviewHoldVolumeRootId]);
 
   const baseLayout = useMemo(
     () =>
@@ -472,6 +482,15 @@ export function GardenTopBoard({
     }
     return focusRoots;
   }, [focusOsnId, garden.volumes, nodeById, nodeIndex, pulseVolumeRoots]);
+
+  const reviewHoldRoots = useMemo(() => {
+    if (!reviewHoldVolumeRootId) return new Set<string>();
+    return volumeRootsInCone(
+      reviewHoldVolumeRootId,
+      garden.volumes,
+      nodeById
+    );
+  }, [reviewHoldVolumeRootId, garden.volumes, nodeById]);
 
   /** screen = pan + scale * layout (no forced focus centering). */
   const viewTransform = useMemo(
@@ -662,6 +681,26 @@ export function GardenTopBoard({
         setLinkError("This OSN is owned by someone else. Links are read-only.");
         return true;
       }
+      if (onBeginEdit) {
+        void onBeginEdit().then((allowed) => {
+          if (!allowed) {
+            setLinkError(
+              "No editions are allowed during team attestation phase. Review evidences to enable progress."
+            );
+            return;
+          }
+          completeLinkPickAfterLease(targetId);
+        });
+        return true;
+      }
+      return completeLinkPickAfterLease(targetId);
+    },
+    [linkEditAllowed, linkMode, onBeginEdit]
+  );
+
+  const completeLinkPickAfterLease = useCallback(
+    (targetId: string) => {
+      if (!linkMode) return false;
       if (targetId === linkMode.fromId) return true; // ignore self; stay in mode
       let result;
       if (linkMode.kind === "attach_native") {
@@ -685,7 +724,7 @@ export function GardenTopBoard({
       onGraphEdited?.();
       return true;
     },
-    [clearLinkMode, garden, linkEditAllowed, linkMode, onGraphEdited]
+    [clearLinkMode, garden, linkMode, onGraphEdited]
   );
 
   const openIfNotPanning = useCallback(
@@ -710,6 +749,7 @@ export function GardenTopBoard({
         setLinkError("This OSN is owned by someone else. Links are read-only.");
         return;
       }
+      const run = () => {
       if (action === "detach_native") {
         const result = detachNativeParent(osnId, garden);
         if (result.ok) onGraphEdited?.();
@@ -728,8 +768,22 @@ export function GardenTopBoard({
       });
       const hit = nodeIndex.get(osnId);
       if (hit) setCursorBoard({ ...hit.point });
+      };
+      if (onBeginEdit) {
+        void onBeginEdit().then((allowed) => {
+          if (!allowed) {
+            setLinkError(
+              "No editions are allowed during team attestation phase. Review evidences to enable progress."
+            );
+            return;
+          }
+          run();
+        });
+        return;
+      }
+      run();
     },
-    [contextMenu, garden, linkEditAllowed, nodeIndex, onGraphEdited]
+    [contextMenu, garden, linkEditAllowed, nodeIndex, onBeginEdit, onGraphEdited]
   );
 
   useEffect(() => {
@@ -869,7 +923,7 @@ export function GardenTopBoard({
             const breathT = volumeBreathT(
               vol.volume_root_id,
               pulseVolumeRoots,
-              holdVolumeRoots,
+              new Set([...holdVolumeRoots, ...reviewHoldRoots]),
               focusBreath
             );
             const peak =
@@ -1046,7 +1100,10 @@ export function GardenTopBoard({
               const b = cited.volume.volume_root_id;
               if (pulseVolumeRoots.has(a) && pulseVolumeRoots.has(b)) {
                 edgeBreathT = focusBreath;
-              } else if (holdVolumeRoots.has(a) && holdVolumeRoots.has(b)) {
+              } else if (
+                (holdVolumeRoots.has(a) || reviewHoldRoots.has(a)) &&
+                (holdVolumeRoots.has(b) || reviewHoldRoots.has(b))
+              ) {
                 edgeBreathT = 1;
               }
             }
@@ -1061,7 +1118,7 @@ export function GardenTopBoard({
               edgeBreathT = volumeBreathT(
                 child.volume.volume_root_id,
                 pulseVolumeRoots,
-                holdVolumeRoots,
+                new Set([...holdVolumeRoots, ...reviewHoldRoots]),
                 focusBreath
               );
             }

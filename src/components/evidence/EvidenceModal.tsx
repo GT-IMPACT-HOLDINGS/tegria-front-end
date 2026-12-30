@@ -46,6 +46,27 @@ interface EvidenceModalProps {
   onOpenOsn?: OpenOsnFromChat;
   /** Usage attribution for the lineage chat (GT3 X-GT3-Actor-* headers). */
   getActor?: () => GtihActor | null;
+  /** Private checkbox stays default. Team review uses Approve and Reject. */
+  teamReview?: {
+    active: boolean;
+    packIsRealized: boolean;
+    samplesReady: boolean;
+    owes: boolean;
+    verdicts: Record<string, "approve" | "reject">;
+    onVerdict: (osnId: string, evidenceId: string, verdict: "approve" | "reject") => void;
+    catchUpMessage?: string | null;
+  } | null;
+  buildChoices?: Array<{ id: string; label: string }>;
+  selectedBuildId?: string;
+  onSelectBuild?: (id: string) => void;
+  /** Past-build archive view: show files, hide Approve/Reject and the checkbox. */
+  readOnly?: boolean;
+  history?: Array<{
+    id: string;
+    result: "happy" | "half-happy";
+    artifactLinks: string[];
+    evidenceLinks: string[];
+  }>;
 }
 
 function looksLikeImage(url: string | null, mediaType: string | null): boolean {
@@ -73,6 +94,12 @@ export function EvidenceModal({
   canApproveOsn,
   onOpenOsn,
   getActor,
+  teamReview = null,
+  buildChoices,
+  selectedBuildId,
+  onSelectBuild,
+  history,
+  readOnly = false,
 }: EvidenceModalProps) {
   const [index, setIndex] = useState(0);
   const [mode, setMode] = useState<PlayfieldMode>("evidence");
@@ -357,12 +384,124 @@ export function EvidenceModal({
         onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3 px-5 py-3 border-b border-white/10 shrink-0">
+          {buildChoices && buildChoices.length > 1 ? (
+            <div className="flex items-center gap-1 shrink-0">
+              {buildChoices.map((choice) => (
+                <button
+                  key={choice.id}
+                  type="button"
+                  onClick={() => onSelectBuild?.(choice.id)}
+                  className={`px-2 py-1 rounded-md text-xs ${
+                    selectedBuildId === choice.id
+                      ? "text-text-primary bg-bg-surface-hover"
+                      : "text-text-muted hover:text-text-primary"
+                  }`}
+                >
+                  {choice.label}
+                </button>
+              ))}
+            </div>
+          ) : null}
+          {history && history.length > 0 && selectedBuildId?.startsWith("history:") ? (
+            <div className="text-text-muted text-xs truncate">
+              {history
+                .filter((row) => `history:${row.id}` === selectedBuildId)
+                .map((row) => (
+                  <span key={row.id}>
+                    {row.result === "happy" ? "Happy sign-off" : "Half-happy sign-off"}
+                    {row.artifactLinks.map((href) => (
+                      <a
+                        key={href}
+                        href={href}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="ml-2 underline"
+                      >
+                        Artifact
+                      </a>
+                    ))}
+                    {row.evidenceLinks.map((href) => (
+                      <a
+                        key={href}
+                        href={href}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="ml-2 underline"
+                      >
+                        Evidence
+                      </a>
+                    ))}
+                  </span>
+                ))}
+            </div>
+          ) : null}
           <div className="flex items-center gap-3 min-w-0">
             {showEvidenceChrome ? (
               <>
                 <span className="text-text-primary text-sm font-medium truncate">
                   {owner}
                 </span>
+                {readOnly ? null : teamReview?.active ? (
+                  <>
+                    {teamReview.catchUpMessage ? (
+                      <span className="text-text-muted text-xs">
+                        {teamReview.catchUpMessage}
+                      </span>
+                    ) : null}
+                    <button
+                      type="button"
+                      disabled={
+                        !approveAllowed ||
+                        !teamReview.owes ||
+                        !teamReview.samplesReady ||
+                        !teamReview.packIsRealized ||
+                        Boolean(
+                          sample &&
+                            teamReview.verdicts[
+                              `${sample.osnId}::${sample.evidenceId}`
+                            ]
+                        )
+                      }
+                      onClick={() => {
+                        if (!sample) return;
+                        teamReview.onVerdict(
+                          sample.osnId,
+                          sample.evidenceId,
+                          "approve"
+                        );
+                      }}
+                      className="px-2 py-1 rounded-md text-xs text-text-primary bg-white/10 hover:bg-white/15 disabled:opacity-40"
+                    >
+                      Approve
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        !approveAllowed ||
+                        !teamReview.owes ||
+                        !teamReview.samplesReady ||
+                        !teamReview.packIsRealized ||
+                        Boolean(
+                          sample &&
+                            teamReview.verdicts[
+                              `${sample.osnId}::${sample.evidenceId}`
+                            ]
+                        )
+                      }
+                      onClick={() => {
+                        if (!sample) return;
+                        teamReview.onVerdict(
+                          sample.osnId,
+                          sample.evidenceId,
+                          "reject"
+                        );
+                      }}
+                      className="px-2 py-1 rounded-md text-xs text-text-primary bg-white/10 hover:bg-white/15 disabled:opacity-40"
+                    >
+                      Reject
+                    </button>
+                  </>
+                ) : readOnly ? null : (
                 <label
                   className={`flex items-center select-none ${
                     approveAllowed ? "cursor-pointer" : "cursor-not-allowed opacity-50"
@@ -382,6 +521,7 @@ export function EvidenceModal({
                     }}
                   />
                 </label>
+                )}
               </>
             ) : (
               <span className="text-text-muted text-sm">Realized Outcome</span>
